@@ -7,3 +7,4 @@
 - [Correctness] Do not crossfade between tracks (fade-out + fade-in overlap): it either cuts the previous track short or plays two songs at once. Remove crossfade_gains/snap entirely; start each track exactly when the previous one ends at full gain — no overlap, nothing cut off.
 - [Correctness] Do not default a UI feature to on (news_enabled=True) so it runs without the user ever asking; default it off and require an explicit click, so nothing surprising plays.
 - [Test] Do not reference numpy as `np` in a test module without importing it; instead, add `import numpy as np` to the test's imports before using `np`.
+- [Git] Do not commit unrelated project work in a home-directory repo tracking a different remote; instead, initialize a standalone repo per project so histories and remotes stay separate.
