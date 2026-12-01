@@ -2288,7 +2288,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     wrap_labels = []  # labels whose wraplength tracks the window width
     font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
     ref_width = [520]   # width at which base font sizes were chosen
-    ref_height = [700]  # height at which base font sizes were chosen
+    ref_height = [900]  # height the base content needs to fit without scrolling
     tracked = []        # [widget, base_pack, base_font, dims] — resized with window
     last_size = [0, 0]
 
@@ -2307,7 +2307,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if w == last_size[0] and h == last_size[1]:
             return
         last_size[0], last_size[1] = w, h
-        scale = max(0.25, min(2.5, min(w / ref_width[0], h / ref_height[0])))
+        scale = max(0.15, min(2.5, min(w / ref_width[0], h / ref_height[0])))
         for widget, pack, base_font, dims in tracked:
             try:
                 if base_font:
@@ -3041,6 +3041,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         level_canvas.itemconfig(level_text, text=f"{peak*100:3.0f}%")
         root.after(300, poll)
 
+    # Open tall enough that the whole control panel (bottom buttons included)
+    # is visible at launch; shrinking the window then scales everything down.
+    root.geometry("520x950")
     root.bind("<Configure>", lambda _e: scale_content())
 
     # Register every widget under the scrollable container so resizing shrinks
