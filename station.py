@@ -2249,6 +2249,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     root.title(f"{station} — AI Radio")
     root.resizable(True, True)
     root.configure(bg=_BG)
+    wrap_labels = []  # labels whose wraplength tracks the window width
 
     stop_event = threading.Event()
     skip_event = threading.Event()
@@ -2302,9 +2303,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Label(root, textvariable=weather_var, font=("Helvetica", 10, "bold"),
               foreground=_TEXT, background=_BG).pack(pady=(0, 2))
     headlines_var = tk.StringVar(value="")
-    ttk.Label(root, textvariable=headlines_var, font=("Helvetica", 9),
+    headlines_lbl = ttk.Label(root, textvariable=headlines_var, font=("Helvetica", 9),
               foreground=_SUBTEXT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 2))
+              justify="center")
+    headlines_lbl.pack(pady=(0, 2))
+    wrap_labels.append(headlines_lbl)
 
     news_var = tk.BooleanVar(value=news_enabled)
 
@@ -2336,9 +2339,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Label(root, text="request (artist or track to hear next)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
     ttk.Button(root, text="Request", command=on_request).pack(pady=(0, 2))
-    ttk.Label(root, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
+    last_request_lbl = ttk.Label(root, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
               foreground=_TEXT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 8))
+              justify="center")
+    last_request_lbl.pack(pady=(0, 8))
+    wrap_labels.append(last_request_lbl)
 
     # ---- genre-time rules: hour → genre, persisted to ~/.radio-genre-time.json ----
     gt_hour_var = tk.StringVar(value="")
@@ -2523,9 +2528,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     stream_btn.pack(pady=(0, 2))
 
     stream_status_var = tk.StringVar(value="")
-    ttk.Label(root, textvariable=stream_status_var,
+    stream_status_lbl = ttk.Label(root, textvariable=stream_status_var,
               font=("Helvetica", 9, "bold"), foreground=_ACCENT, background=_BG,
-              wraplength=460, justify="center").pack(pady=(0, 8))
+              wraplength=460, justify="center")
+    stream_status_lbl.pack(pady=(0, 8))
+    wrap_labels.append(stream_status_lbl)
 
     def show_weather(w):
         root.after(0, lambda: weather_var.set(w))
@@ -2615,16 +2622,20 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Label(root, text="Now playing:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
     track_var = tk.StringVar(value="—")
-    ttk.Label(root, textvariable=track_var, font=("Helvetica", 16, "bold"),
+    track_lbl = ttk.Label(root, textvariable=track_var, font=("Helvetica", 16, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center").pack()
+              justify="center")
+    track_lbl.pack()
+    wrap_labels.append(track_lbl)
     ttk.Label(root, textvariable=info_var, font=("Helvetica", 10),
               foreground=_TEXT, background=_BG).pack(pady=(0, 6))
 
     prompt_var = tk.StringVar(value="")
-    ttk.Label(root, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
+    prompt_lbl = ttk.Label(root, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 8))
+              justify="center")
+    prompt_lbl.pack(pady=(0, 8))
+    wrap_labels.append(prompt_lbl)
 
     # Stream indicator — VLC hears the same audio as your local speakers
     # (named stream_track_var so it doesn't collide with the stream_var
@@ -2632,16 +2643,20 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     stream_track_var = tk.StringVar(value="—")
     ttk.Label(root, text="Streaming to VLC:", font=("Helvetica", 9),
               foreground=_SUBTEXT, background=_BG).pack()
-    ttk.Label(root, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
+    stream_track_lbl = ttk.Label(root, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 6))
+              justify="center")
+    stream_track_lbl.pack(pady=(0, 6))
+    wrap_labels.append(stream_track_lbl)
 
     ttk.Label(root, text="Up next:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
     next_track_var = tk.StringVar(value="—")
-    ttk.Label(root, textvariable=next_track_var, font=("Helvetica", 13),
+    next_track_lbl = ttk.Label(root, textvariable=next_track_var, font=("Helvetica", 13),
               foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 6))
+              justify="center")
+    next_track_lbl.pack(pady=(0, 6))
+    wrap_labels.append(next_track_lbl)
 
     # Level meter — prominent visual so you can see the station is producing audio
     level_canvas = tk.Canvas(root, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
@@ -2842,6 +2857,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         level_canvas.itemconfig(level_text, text=f"{peak*100:3.0f}%")
         root.after(300, poll)
 
+    def on_resize(_event):
+        # keep wrapped labels reflowing as the window is resized
+        w = max(200, root.winfo_width() - 40)
+        for lbl in wrap_labels:
+            lbl.config(wraplength=w)
+
+    root.bind("<Configure>", on_resize)
     poll()
     root.mainloop()
 
@@ -2979,8 +3001,11 @@ def main():
             sys.exit(f"music dir not found: {music_dir}")
 
         if args.gui:
+            # GUI owns the news default: off unless the user clicks the checkbox.
+            # launch_gui restores a saved news_enabled from ~/.radio-station.json
+            # if the user explicitly enabled it before.
             launch_gui(music_dir, args.station, args.model, args.city, args.news,
-                       args.hours, args.device, news_enabled=news_enabled,
+                       args.hours, args.device,
                        stream=args.stream, stream_host=args.stream_host,
                        stream_port=args.stream_port, stream_mount=args.stream_mount,
                        stream_password=args.stream_password,
