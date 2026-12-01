@@ -2251,6 +2251,29 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     root.configure(bg=_BG)
     wrap_labels = []  # labels whose wraplength tracks the window width
 
+    # Scrollable container so the whole UI still fits when the window is made
+    # shorter than the content (nothing gets cut off at the bottom).
+    container = tk.Frame(root, bg=_BG)
+    container.pack(fill=tk.BOTH, expand=True)
+    canvas = tk.Canvas(container, bg=_BG, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
+    content = tk.Frame(canvas, bg=_BG)
+    content.bind(
+        "<Configure>",
+        lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
+    )
+    canvas.create_window((0, 0), window=content, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    def _on_mousewheel(event):
+        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    canvas.bind_all("<MouseWheel>", _on_mousewheel)
+    canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
+    canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+
     stop_event = threading.Event()
     skip_event = threading.Event()
     pause_event = threading.Event()
@@ -2277,33 +2300,33 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
 
     # station name
-    ttk.Label(root, text=station, font=("Helvetica", 24, "bold"),
+    ttk.Label(content, text=station, font=("Helvetica", 24, "bold"),
               foreground=_ACCENT, background=_BG).pack(pady=(18, 2))
-    ttk.Label(root, text="AI Radio Station", font=("Helvetica", 11),
+    ttk.Label(content, text="AI Radio Station", font=("Helvetica", 11),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 10))
 
     # on-air indicator light
-    air_dot = tk.Label(root, text="● OFF AIR", font=("Helvetica", 12, "bold"),
+    air_dot = tk.Label(content, text="● OFF AIR", font=("Helvetica", 12, "bold"),
                        foreground=_WARN_RED, background=_BG)
     air_dot.pack(pady=(0, 14))
 
     # music folder
     folder_var = tk.StringVar(value=str(music_dir[0]))
-    folder_entry = ttk.Entry(root, textvariable=folder_var, width=50)
+    folder_entry = ttk.Entry(content, textvariable=folder_var, width=50)
     folder_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(root, text="music folder", font=("Helvetica", 8),
+    ttk.Label(content, text="music folder", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 4))
 
     city_var = tk.StringVar(value=city)
-    city_entry = ttk.Entry(root, textvariable=city_var, width=50)
+    city_entry = ttk.Entry(content, textvariable=city_var, width=50)
     city_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(root, text="city (weather)", font=("Helvetica", 8),
+    ttk.Label(content, text="city (weather)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
     weather_var = tk.StringVar(value="—")
-    ttk.Label(root, textvariable=weather_var, font=("Helvetica", 10, "bold"),
+    ttk.Label(content, textvariable=weather_var, font=("Helvetica", 10, "bold"),
               foreground=_TEXT, background=_BG).pack(pady=(0, 2))
     headlines_var = tk.StringVar(value="")
-    headlines_lbl = ttk.Label(root, textvariable=headlines_var, font=("Helvetica", 9),
+    headlines_lbl = ttk.Label(content, textvariable=headlines_var, font=("Helvetica", 9),
               foreground=_SUBTEXT, background=_BG, wraplength=460,
               justify="center")
     headlines_lbl.pack(pady=(0, 2))
@@ -2323,7 +2346,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if state["playing"]:
             air_dot.config(text="● ON AIR", foreground=air_color())
 
-    ttk.Checkbutton(root, text="Play news headlines", variable=news_var,
+    ttk.Checkbutton(content, text="Play news headlines", variable=news_var,
                     command=on_news_toggle).pack(pady=(0, 8))
 
     # ---- conversational request: listener asks to hear an artist/track next ----
@@ -2334,12 +2357,18 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         set_request(request_var.get())
         last_request_var.set("Last request: " + (request_var.get() or "—"))
         request_var.set("")
+        # If the station is playing, interrupt the current track so the request
+        # is picked up on the next pass instead of waiting for the whole pass to
+        # finish (run_station only calls take_request() once per pass, and play()
+        # blocks until the pass completes).
+        if state["playing"]:
+            skip_event.set()
 
-    ttk.Entry(root, textvariable=request_var, width=50).pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(root, text="request (artist or track to hear next)", font=("Helvetica", 8),
+    ttk.Entry(content, textvariable=request_var, width=50).pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
+    ttk.Label(content, text="request (artist or track to hear next)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
-    ttk.Button(root, text="Request", command=on_request).pack(pady=(0, 2))
-    last_request_lbl = ttk.Label(root, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
+    ttk.Button(content, text="Request", command=on_request).pack(pady=(0, 2))
+    last_request_lbl = ttk.Label(content, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
               foreground=_TEXT, background=_BG, wraplength=460,
               justify="center")
     last_request_lbl.pack(pady=(0, 8))
@@ -2392,9 +2421,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             if not seen:
                 gt_rules_list.insert(tk.END, "(no genres detected yet)")
 
-    ttk.Label(root, text="Genre by time of day", font=("Helvetica", 10, "bold"),
+    ttk.Label(content, text="Genre by time of day", font=("Helvetica", 10, "bold"),
               foreground=_TEXT, background=_BG).pack(pady=(10, 2))
-    gt_row = tk.Frame(root, bg=_BG)
+    gt_row = tk.Frame(content, bg=_BG)
     gt_row.pack(pady=(0, 2))
     ttk.Entry(gt_row, textvariable=gt_hour_var, width=8).pack(side=tk.LEFT, padx=(0, 2))
     ttk.Label(gt_row, text="→", foreground=_SUBTEXT, background=_BG).pack(side=tk.LEFT)
@@ -2403,18 +2432,18 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                            foreground=_ACCENT, background=_PANEL)
     _style_btn(gt_add_btn, _ACCENT, _PANEL)
     gt_add_btn.pack(side=tk.LEFT, padx=(4, 0))
-    gt_rules_list = tk.Listbox(root, height=4, width=34)
+    gt_rules_list = tk.Listbox(content, height=4, width=34)
     gt_rules_list.pack(fill=tk.X, expand=True, padx=12, pady=(2, 2))
     rebuild_gt_list()
-    gt_rem_btn = tk.Button(root, text="Remove selected rule", command=on_gt_remove,
+    gt_rem_btn = tk.Button(content, text="Remove selected rule", command=on_gt_remove,
                            foreground=_WARN_RED, background=_PANEL)
     _style_btn(gt_rem_btn, _WARN_RED, _PANEL)
     gt_rem_btn.pack(pady=(0, 4))
-    ttk.Label(root, text="e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz",
+    ttk.Label(content, text="e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
 
     write_tags_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(root, text="Write looked-up genres back to MP3 ID3 tags",
+    tk.Checkbutton(content, text="Write looked-up genres back to MP3 ID3 tags",
                    variable=write_tags_var, foreground=_TEXT, background=_BG,
                    selectcolor=_PANEL).pack(pady=(0, 6))
 
@@ -2522,13 +2551,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         else:
             stop_stream()
 
-    stream_btn = tk.Button(root, text="Start stream", command=toggle_stream,
+    stream_btn = tk.Button(content, text="Start stream", command=toggle_stream,
                            foreground=_OK_GREEN, background=_PANEL)
     _style_btn(stream_btn, _OK_GREEN, _PANEL)
     stream_btn.pack(pady=(0, 2))
 
     stream_status_var = tk.StringVar(value="")
-    stream_status_lbl = ttk.Label(root, textvariable=stream_status_var,
+    stream_status_lbl = ttk.Label(content, textvariable=stream_status_var,
               font=("Helvetica", 9, "bold"), foreground=_ACCENT, background=_BG,
               wraplength=460, justify="center")
     stream_status_lbl.pack(pady=(0, 8))
@@ -2616,22 +2645,22 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         station_thread[0].start()
 
     status_var = tk.StringVar(value="Off air")
-    ttk.Label(root, textvariable=status_var, font=("Helvetica", 11, "bold"),
+    ttk.Label(content, textvariable=status_var, font=("Helvetica", 11, "bold"),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 10))
 
-    ttk.Label(root, text="Now playing:", font=("Helvetica", 10),
+    ttk.Label(content, text="Now playing:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
     track_var = tk.StringVar(value="—")
-    track_lbl = ttk.Label(root, textvariable=track_var, font=("Helvetica", 16, "bold"),
+    track_lbl = ttk.Label(content, textvariable=track_var, font=("Helvetica", 16, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
               justify="center")
     track_lbl.pack()
     wrap_labels.append(track_lbl)
-    ttk.Label(root, textvariable=info_var, font=("Helvetica", 10),
+    ttk.Label(content, textvariable=info_var, font=("Helvetica", 10),
               foreground=_TEXT, background=_BG).pack(pady=(0, 6))
 
     prompt_var = tk.StringVar(value="")
-    prompt_lbl = ttk.Label(root, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
+    prompt_lbl = ttk.Label(content, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
               justify="center")
     prompt_lbl.pack(pady=(0, 8))
@@ -2641,30 +2670,30 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     # (named stream_track_var so it doesn't collide with the stream_var
     #  BooleanVar bound to the "Stream to internet" checkbox above)
     stream_track_var = tk.StringVar(value="—")
-    ttk.Label(root, text="Streaming to VLC:", font=("Helvetica", 9),
+    ttk.Label(content, text="Streaming to VLC:", font=("Helvetica", 9),
               foreground=_SUBTEXT, background=_BG).pack()
-    stream_track_lbl = ttk.Label(root, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
+    stream_track_lbl = ttk.Label(content, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
               foreground=_ACCENT, background=_BG, wraplength=460,
               justify="center")
     stream_track_lbl.pack(pady=(0, 6))
     wrap_labels.append(stream_track_lbl)
 
-    ttk.Label(root, text="Up next:", font=("Helvetica", 10),
+    ttk.Label(content, text="Up next:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
     next_track_var = tk.StringVar(value="—")
-    next_track_lbl = ttk.Label(root, textvariable=next_track_var, font=("Helvetica", 13),
+    next_track_lbl = ttk.Label(content, textvariable=next_track_var, font=("Helvetica", 13),
               foreground=_ACCENT, background=_BG, wraplength=460,
               justify="center")
     next_track_lbl.pack(pady=(0, 6))
     wrap_labels.append(next_track_lbl)
 
     # Level meter — prominent visual so you can see the station is producing audio
-    level_canvas = tk.Canvas(root, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
+    level_canvas = tk.Canvas(content, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
     level_canvas.pack(fill=tk.X, expand=True, padx=12, pady=(0, 4))
     level_bar = level_canvas.create_rectangle(2, 2, 2, 26, fill=_OK_GREEN, outline="")
     level_text = level_canvas.create_text(160, 14, text="—", fill=_TEXT, font=("Helvetica", 10, "bold"))
 
-    ctl = tk.Frame(root, bg=_BG)
+    ctl = tk.Frame(content, bg=_BG)
     ctl.pack(pady=(0, 8))
 
     def start():
@@ -2755,7 +2784,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                              length=120)
     volume_scale.pack(side=tk.LEFT, padx=4)
 
-    btns = tk.Frame(root, bg=_BG)
+    btns = tk.Frame(content, bg=_BG)
     btns.pack(pady=(0, 14))
 
     switch_btn = tk.Button(btns, text="Switch music folder", command=switch_folder,
@@ -2763,7 +2792,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     _style_btn(switch_btn, _TEXT, _PANEL)
     switch_btn.pack(side=tk.LEFT, padx=6)
 
-    ttk.Label(root, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
+    ttk.Label(content, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
 
     start_btn = tk.Button(btns, text="Go on air", command=start,
@@ -2859,7 +2888,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     def on_resize(_event):
         # keep wrapped labels reflowing as the window is resized
-        w = max(200, root.winfo_width() - 40)
+        w = max(200, canvas.winfo_width() - 40)
         for lbl in wrap_labels:
             lbl.config(wraplength=w)
 
