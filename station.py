@@ -2285,18 +2285,24 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     root.configure(bg=_BG)
     wrap_labels = []  # labels whose wraplength tracks the window width
     font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
-    ref_width = [600]  # width at which base font sizes were chosen
+    ref_width = [600]   # width at which base font sizes were chosen
+    ref_height = [850]  # height at which base font sizes were chosen
 
     def scale_content(_e=None):
         # Make fonts shrink/grow with the window so the whole UI still fits
         # smaller, with the scrollbar as a last resort when content overflows.
+        # Scale is driven by the tighter of width or height so shrinking either
+        # dimension makes everything smaller.
         try:
             w = canvas.winfo_width()
+            h = canvas.winfo_height()
         except Exception:
             return
-        if w <= 1:
+        if w <= 1 or h <= 1:
             return
-        scale = max(0.55, min(1.6, w / ref_width[0]))
+        scale_w = w / ref_width[0]
+        scale_h = h / ref_height[0]
+        scale = max(0.5, min(1.7, min(scale_w, scale_h)))
         for widget, base in font_widgets:
             try:
                 name, size, *rest = base
@@ -2306,7 +2312,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                 pass
         # reflow wrapped labels to the narrower window width
         try:
-            wr = max(220, w - 40)
+            wr = max(200, w - 40)
         except Exception:
             wr = 460
         for lbl in wrap_labels:
@@ -2315,18 +2321,20 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             except Exception:
                 pass
 
-    last_width = [0]
+    last_size = [0, 0]
 
     def on_canvas_config(event):
         w = event.width
+        h = event.height
         # stretch the inner content frame to canvas width so labels wrap
         # narrower as the window shrinks (everything fits, smaller)
         try:
             canvas.itemconfig(content_win, width=w)
         except Exception:
             pass
-        if w != last_width[0]:
-            last_width[0] = w
+        if w != last_size[0] or h != last_size[1]:
+            last_size[0] = w
+            last_size[1] = h
             scale_content()
 
     # Scrollable container so the whole UI still fits when the window is made
