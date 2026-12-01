@@ -2247,7 +2247,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     root = tk.Tk()
     root.title(f"{station} — AI Radio")
-    root.resizable(False, False)
+    root.resizable(True, True)
     root.configure(bg=_BG)
 
     stop_event = threading.Event()
@@ -2289,13 +2289,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     # music folder
     folder_var = tk.StringVar(value=str(music_dir[0]))
     folder_entry = ttk.Entry(root, textvariable=folder_var, width=50)
-    folder_entry.pack(pady=(0, 2))
+    folder_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
     ttk.Label(root, text="music folder", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 4))
 
     city_var = tk.StringVar(value=city)
     city_entry = ttk.Entry(root, textvariable=city_var, width=50)
-    city_entry.pack(pady=(0, 2))
+    city_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
     ttk.Label(root, text="city (weather)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
     weather_var = tk.StringVar(value="—")
@@ -2332,7 +2332,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         last_request_var.set("Last request: " + (request_var.get() or "—"))
         request_var.set("")
 
-    ttk.Entry(root, textvariable=request_var, width=50).pack(pady=(0, 2))
+    ttk.Entry(root, textvariable=request_var, width=50).pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
     ttk.Label(root, text="request (artist or track to hear next)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
     ttk.Button(root, text="Request", command=on_request).pack(pady=(0, 2))
@@ -2399,7 +2399,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     _style_btn(gt_add_btn, _ACCENT, _PANEL)
     gt_add_btn.pack(side=tk.LEFT, padx=(4, 0))
     gt_rules_list = tk.Listbox(root, height=4, width=34)
-    gt_rules_list.pack(pady=(2, 2))
+    gt_rules_list.pack(fill=tk.X, expand=True, padx=12, pady=(2, 2))
     rebuild_gt_list()
     gt_rem_btn = tk.Button(root, text="Remove selected rule", command=on_gt_remove,
                            foreground=_WARN_RED, background=_PANEL)
@@ -2645,7 +2645,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     # Level meter — prominent visual so you can see the station is producing audio
     level_canvas = tk.Canvas(root, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
-    level_canvas.pack(pady=(0, 4))
+    level_canvas.pack(fill=tk.X, expand=True, padx=12, pady=(0, 4))
     level_bar = level_canvas.create_rectangle(2, 2, 2, 26, fill=_OK_GREEN, outline="")
     level_text = level_canvas.create_text(160, 14, text="—", fill=_TEXT, font=("Helvetica", 10, "bold"))
 
