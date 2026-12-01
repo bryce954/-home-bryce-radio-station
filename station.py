@@ -36,6 +36,7 @@ import select
 import tempfile
 import threading
 import time
+import webbrowser
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -376,7 +377,10 @@ def _refresh_metadata(tracks, music_dir, write_tags=False):
     # file reflects real genres instead of "unknown".
     try:
         learning = load_learning()
-        write_crate_report(tracks, learning)
+        suggestions = suggest_downloads(tracks, learning)
+        write_crate_report(tracks, learning, suggestions=suggestions)
+        if suggestions:
+            open_suggestions_in_browser(suggestions, DEFAULT_STATION)
     except Exception:
         pass
 
@@ -1852,10 +1856,10 @@ def library_summary(tracks):
     }
 
 
-def suggest_downloads(tracks, learning, limit=6):
-    """Concrete music to download: first expand genres and artists already in
-    the crates (what the station plays), then fill genre gaps. Returns a list of
-    {artist, album, genre, year, reason} dicts, never more than `limit`."""
+def _canned_suggestions(tracks, learning, limit=6):
+    """Hardcoded fallback: expand genres already in the crates (thin ones
+    first), then fill missing genres, then single-track artists. Used when
+    ollama is unavailable so the station still offers download ideas."""
     summary = library_summary(tracks)
     n = summary["n"]
     if n == 0:
@@ -1863,10 +1867,6 @@ def suggest_downloads(tracks, learning, limit=6):
     catalog_genres = {c["genre"] for c in _DOWNLOAD_CATALOG}
     suggestions = []
     seen = set()
-    # 1. Expand genres already in the crates — what the station plays — thin
-    #    genres first so under-represented ones get topped up before popular
-    #    ones, then well-represented ones so the user can get more of what they
-    #    already like.
     present_genres = sorted(
         [g for g in summary["genre_counts"] if g in catalog_genres],
         key=lambda g: summary["genre_counts"][g],
@@ -1893,7 +1893,6 @@ def suggest_downloads(tracks, learning, limit=6):
         })
         if len(suggestions) >= limit:
             return suggestions
-    # 2. Fill gaps — genres not in the crates at all.
     for genre in summary["missing"]:
         if genre in seen:
             continue
@@ -1911,7 +1910,6 @@ def suggest_downloads(tracks, learning, limit=6):
         })
         if len(suggestions) >= limit:
             return suggestions
-    # 3. Expand the thinnest artists the user already has.
     if len(suggestions) < limit:
         for artist, count in sorted(summary["artist_counts"].items(), key=lambda kv: kv[1]):
             if artist == "unknown artist" or count > 1:
@@ -1931,9 +1929,67 @@ def suggest_downloads(tracks, learning, limit=6):
     return suggestions[:limit]
 
 
-def crate_report(tracks, learning):
+def suggest_downloads(tracks, learning, limit=6):
+    """Ask the local LLM what music to download next, based on the library
+    profile (genres, artists, play/skip history from ~/.radio_learning.json).
+    Returns a list of {artist, album, genre, year, reason} dicts, never more
+    than `limit`. Falls back to canned suggestions when ollama is unavailable."""
+    summary = library_summary(tracks)
+    n = summary["n"]
+    if n == 0:
+        return []
+    prompt = (
+        "You are a radio station manager choosing what music to download next. "
+        "Here is the current library profile:\n"
+        f"- {n} tracks total\n"
+        f"- Genres and counts: {summary['genre_counts']}\n"
+        f"- Artists and counts: {summary['artist_counts']}\n"
+        f"- Play/skip feedback per genre: {learning.get('genres', {})}\n"
+        f"- Play/skip feedback per artist: {learning.get('artists', {})}\n"
+        f"- Genres missing entirely: {summary['missing']}\n"
+        f"- Thin genres (1 track): {summary['thin']}\n"
+        f"Recommend up to {limit} specific albums or artists to download, with "
+        "a short reason for each grounded in the profile above. "
+        "Return ONLY JSON: "
+        '[{"artist": "...", "album": "...", "genre": "...", "year": ..., "reason": "..."}].\n'
+        "Year is the release year (or null if unknown). Keep reasons short — "
+        "one sentence, no bullet points.\n"
+    )
+    try:
+        body = json.dumps({
+            "model": LLM_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "format": "json",
+            "stream": False,
+        }).encode()
+        req = urllib.request.Request(OLLAMA_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            reply = json.loads(r.read())["message"]["content"]
+        data = json.loads(reply)
+        if not isinstance(data, list):
+            return _canned_suggestions(tracks, learning, limit)
+        out = []
+        for item in data[:limit]:
+            out.append({
+                "artist": str(item.get("artist", "") or "").strip(),
+                "album": str(item.get("album", "") or "").strip(),
+                "genre": str(item.get("genre", "") or "").strip(),
+                "year": item.get("year"),
+                "reason": str(item.get("reason", "") or "").strip(),
+            })
+        good = [s for s in out if s["artist"] or s["album"]]
+        return good[:limit] if good else _canned_suggestions(tracks, learning, limit)
+    except Exception as e:
+        print(f"(ollama unavailable for download suggestions: {e}; canned suggestions)", flush=True)
+        return _canned_suggestions(tracks, learning, limit)
+
+
+def crate_report(tracks, learning, suggestions=None):
     """Human-readable inventory of the crates plus download suggestions.
-    Printed at startup (CLI) and shown in the GUI."""
+    Printed at startup (CLI) and shown in the GUI. `suggestions` is computed
+    once by the caller so the AI isn't asked twice (once for the console, once
+    for the browser window)."""
     summary = library_summary(tracks)
     n = summary["n"]
     lines = [f"Crate report — {n} track{'s' if n != 1 else ''}"]
@@ -1943,10 +1999,11 @@ def crate_report(tracks, learning):
         streak = int(learning.get("skip_streak", 0))
         if streak:
             lines.append(f"Skips in a row: {streak}")
-    suggs = suggest_downloads(tracks, learning)
-    if suggs:
+    if suggestions is None:
+        suggestions = suggest_downloads(tracks, learning)
+    if suggestions:
         lines.append("Suggested to download:")
-        for s in suggs:
+        for s in suggestions:
             year = f" ({s['year']})" if s["year"] else ""
             lines.append(f"  • {s['artist']} — {s['album']}{year} [{s['genre']}] ({s['reason']})")
     else:
@@ -1954,15 +2011,54 @@ def crate_report(tracks, learning):
     return "\n".join(lines)
 
 
-def write_crate_report(tracks, learning, path=None):
+def write_crate_report(tracks, learning, path=None, suggestions=None):
     """Write the crate report + download suggestions to a file so they can be
     copied and pasted from there instead of hunting through terminal output."""
     path = path or Path.home() / ".radio_crate_report.txt"
     try:
-        path.write_text(crate_report(tracks, learning) + "\n")
+        path.write_text(crate_report(tracks, learning, suggestions=suggestions) + "\n")
     except Exception as e:
         print(f"(could not write crate report to {path}: {e})", flush=True)
     return path
+
+
+def open_suggestions_in_browser(suggestions, station):
+    """Render the AI's download suggestions as a small HTML page and open the
+    default browser so the user can see (and click) what to add next."""
+    rows = ""
+    for s in suggestions:
+        year = f" ({s['year']})" if s.get("year") else ""
+        genre = f" [{s['genre']}]" if s.get("genre") else ""
+        reason = html.escape(s.get("reason", ""))
+        rows += (
+            f"<tr><td>{html.escape(s.get('artist', ''))}</td>"
+            f"<td>{html.escape(s.get('album', ''))}{year}</td>"
+            f"<td>{html.escape(s.get('genre', ''))}</td>"
+            f"<td>{reason}</td></tr>"
+        )
+    html_doc = f"""\
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>{station} — Download suggestions</title>
+<style>
+body{{font-family:sans-serif;background:#111;color:#eee;padding:2rem;}}
+h1{{color:#0ff;}}
+table{{border-collapse:collapse;width:100%;margin-top:1rem;}}
+th,td{{border:1px solid #444;padding:.5rem;text-align:left;}}
+th{{background:#222;color:#0ff;}}
+tr:nth-child(even){{background:#1a1a1a;}}
+</style>
+</head><body>
+<h1>{html.escape(station)} — what to download next</h1>
+<p>The local AI picked these based on your library's genres, artists, and play/skip history.</p>
+<table><thead><tr><th>Artist</th><th>Album</th><th>Genre</th><th>Why</th></tr></thead>
+<tbody>{rows}</tbody></table>
+</body></html>"""
+    path = Path.home() / ".radio_suggestions.html"
+    try:
+        path.write_text(html_doc)
+        webbrowser.open(f"file://{path}")
+    except Exception as e:
+        print(f"(could not open suggestions browser: {e})", flush=True)
 
 
 def run_station(music_dir, station, model, city, news_url, hours, device=None,
@@ -1997,12 +2093,12 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     if target_genre and not any(t.get("genre") == target_genre for t in tracks):
         print(f"(genre-time rule {now.hour}:{target_genre} — no {target_genre} "
               f"tracks in library; normal ordering)", flush=True)
-    report = crate_report(tracks, learning)
+    suggs = suggest_downloads(tracks, learning)
+    report = crate_report(tracks, learning, suggestions=suggs)
     print(report)
-    report_path = write_crate_report(tracks, learning)
+    report_path = write_crate_report(tracks, learning, suggestions=suggs)
     print(f"Crate report saved to {report_path} (you can copy the suggestions from there)")
     prompt = add_music_prompt(tracks, learning)
-    suggs = suggest_downloads(tracks, learning)
     if suggs and on_prompt:
         top = suggs[0]
         year = f" ({top['year']})" if top["year"] else ""

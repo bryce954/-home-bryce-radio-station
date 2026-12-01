@@ -694,20 +694,41 @@ def test_library_summary_counts_genres_and_artists():
     assert "Rock" in s["missing"]      # in catalog, not in library
 
 
-def test_suggest_downloads_expands_what_is_played_first():
-    # Suggestions should prioritize genres already in the crates (what the
-    # station plays) over genres the library lacks.
+def test_suggest_downloads_asks_llm_for_recommendations():
+    # The LLM gets the library profile (genres, artists, play/skip history)
+    # and returns its own download picks in its own words.
     tracks = [
-        {"path": f"j{i}.wav", "name": f"j{i}.wav", "artist": "Miles Davis", "genre": "Jazz"}
-        for i in range(2)
-    ] + [
-        {"path": "r1.wav", "name": "r1.wav", "artist": "The Beatles", "genre": "Rock"},
+        {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
+        {"path": "p1.wav", "name": "p1.wav", "artist": "The Offspring", "genre": "Punk"},
     ]
-    suggs = station.suggest_downloads(tracks, {})
-    assert suggs, "should suggest something"
-    # Present genres come before missing ones
-    first_two = {s["genre"] for s in suggs[:2]}
-    assert first_two == {"Jazz", "Rock"}, suggs  # both present genres first
+    learning = {
+        "genres": {"Punk": {"plays": 10, "skips": 2}, "Jazz": {"plays": 1, "skips": 0}},
+        "artists": {"The Offspring": {"plays": 10, "skips": 2}},
+    }
+    sent = {}
+
+    def fake_urlopen(req, *a, **k):
+        sent["body"] = json.loads(req.data)["messages"][0]["content"]
+        return _CannedResp(json.dumps([
+            {"artist": "Buena Vista Social Club", "album": "Buena Vista Social Club",
+             "genre": "Latin", "year": 1997, "reason": "you have no Latin yet"}
+        ]))
+
+    orig = station.urllib.request.urlopen
+    station.urllib.request.urlopen = fake_urlopen
+    try:
+        suggs = station.suggest_downloads(tracks, learning, limit=3)
+    finally:
+        station.urllib.request.urlopen = orig
+    assert len(suggs) == 1
+    assert suggs[0]["artist"] == "Buena Vista Social Club"
+    assert suggs[0]["genre"] == "Latin"
+    body = sent["body"]
+    # The prompt carries the real library profile, not hardcoded rules.
+    assert "Punk" in body and "Jazz" in body
+    assert "The Offspring" in body
+    assert "Miles Davis" in body
+    assert "10" in body  # play counts from learning
 
 
 class _FakeMutagenFile:
@@ -768,30 +789,28 @@ def test_write_meta_returns_false_when_mutagen_fails():
         assert s["artist"] and s["album"] and s["reason"]
 
 
-def test_suggest_downloads_thin_present_genre_before_well_represented():
-    # A genre with 1 track should be suggested before a genre with many tracks.
+def test_canned_suggestions_thin_present_genre_before_well_represented():
+    # Fallback: a genre with 1 track comes before a genre with many tracks.
     tracks = [
         {"path": f"p{i}.wav", "name": f"p{i}.wav", "artist": "The Offspring", "genre": "Punk"}
         for i in range(6)
     ] + [
         {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
     ]
-    suggs = station.suggest_downloads(tracks, {})
+    suggs = station._canned_suggestions(tracks, {})
     assert suggs
     assert suggs[0]["genre"] == "Jazz", suggs  # thin present genre (1 track) first
-    # Punk (well represented) may not fit within limit=6 after missing genres
-    # fill the rest, so don't require it — just confirm Jazz beats it.
     punk_positions = [i for i, s in enumerate(suggs) if s["genre"] == "Punk"]
     if punk_positions:
         assert punk_positions[0] > 0, "Jazz (thin) should come before Punk (well represented)"
 
 
-def test_suggest_downloads_still_fills_missing_genres():
-    # Missing genres still get suggested after present ones.
+def test_canned_suggestions_still_fills_missing_genres():
+    # Fallback: missing genres still get suggested after present ones.
     tracks = [
         {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
     ]
-    suggs = station.suggest_downloads(tracks, {})
+    suggs = station._canned_suggestions(tracks, {})
     assert suggs
     genres = [s["genre"] for s in suggs]
     assert "Jazz" in genres  # present genre suggested
@@ -800,6 +819,7 @@ def test_suggest_downloads_still_fills_missing_genres():
 
 def test_suggest_downloads_empty_library():
     assert station.suggest_downloads([], {}) == []
+    assert station._canned_suggestions([], {}) == []
 
 
 def test_crate_report_mentions_track_count():
@@ -809,6 +829,32 @@ def test_crate_report_mentions_track_count():
     report = station.crate_report(tracks, {})
     assert "1 track" in report
     assert "Suggested to download:" in report
+
+
+def test_open_suggestions_in_browser_writes_html_and_opens():
+    with tempfile.TemporaryDirectory() as d:
+        _set_home({}, d)
+        opened = {}
+
+        def fake_open(url):
+            opened["url"] = url
+
+        orig_open = station.webbrowser.open
+        station.webbrowser.open = fake_open
+        try:
+            suggs = [{"artist": "Buena Vista Social Club", "album": "Buena Vista Social Club",
+                      "genre": "Latin", "year": 1997,
+                      "reason": "you have no Latin yet"}]
+            station.open_suggestions_in_browser(suggs, "Bryce FM")
+            assert opened["url"].startswith("file://")
+            html_doc = Path(opened["url"][len("file://"):]).read_text()
+            assert "Buena Vista Social Club" in html_doc
+            assert "Latin" in html_doc
+            assert "you have no Latin yet" in html_doc
+            assert "1997" in html_doc
+        finally:
+            station.webbrowser.open = orig_open
+            station.Path.home = Path.home
 
 
 def test_parse_hour_spec_single_and_range():
@@ -1028,11 +1074,12 @@ if __name__ == "__main__":
     test_add_music_prompt_skip_streak_triggers()
     test_add_music_prompt_healthy_library_is_none()
     test_library_summary_counts_genres_and_artists()
-    test_suggest_downloads_expands_what_is_played_first()
-    test_suggest_downloads_thin_present_genre_before_well_represented()
-    test_suggest_downloads_still_fills_missing_genres()
+    test_suggest_downloads_asks_llm_for_recommendations()
+    test_canned_suggestions_thin_present_genre_before_well_represented()
+    test_canned_suggestions_still_fills_missing_genres()
     test_suggest_downloads_empty_library()
     test_crate_report_mentions_track_count()
+    test_open_suggestions_in_browser_writes_html_and_opens()
     test_parse_hour_spec_single_and_range()
     test_parse_hour_spec_rejects_bad_hours()
     test_hour_matches()
