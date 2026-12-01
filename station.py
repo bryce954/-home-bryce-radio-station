@@ -859,6 +859,38 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=N
                                news_bit=news_bit, track_line=track_line)
 
 
+def dj_chat(listener_text, station, model):
+    """Ask the local ollama LLM for a short DJ confirmation to a listener's
+    message/request. Returns a short spoken-sounding reply, or a canned one
+    when ollama is offline. Nothing leaves the machine."""
+    now = datetime.datetime.now().strftime("%I:%M %p")
+    prompt = (
+        f"You are a friendly radio DJ on {station}. It's {now}. "
+        f"A listener just said: \"{listener_text}\". "
+        f"Reply in ONE short, punchy, conversational sentence as a DJ on the air "
+        f"would — confirm you heard them and say you'll play it next if it's a "
+        f"song/artist request, or just chat back naturally otherwise. "
+        f"No bullet points, no quotes, no emojis, no stage directions, no "
+        f"mentioning you're an AI.\n"
+    )
+    try:
+        body = json.dumps({
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+        }).encode()
+        req = urllib.request.Request(
+            OLLAMA_URL, data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=60) as r:
+            reply = json.loads(r.read())["message"]["content"]
+        return reply.strip().strip('"')
+    except Exception as e:
+        print(f"(ollama unavailable for chat: {e}; canned reply)", flush=True)
+        return f"You got it — I'll get that on the air next on {station}."
+
+
 def voice(text, out_path):
     if shutil.which("piper") is None or not text:
         return None
@@ -2349,25 +2381,63 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Checkbutton(content, text="Play news headlines", variable=news_var,
                     command=on_news_toggle).pack(pady=(0, 8))
 
-    # ---- conversational request: listener asks to hear an artist/track next ----
+    # ---- chat with the DJ: listener types a request/message, DJ responds ----
     last_request_var = tk.StringVar(value="Last request: —")
     request_var = tk.StringVar(value="")
 
-    def on_request():
-        set_request(request_var.get())
-        last_request_var.set("Last request: " + (request_var.get() or "—"))
+    def append_chat(who, text):
+        chat_txt.configure(state="normal")
+        chat_txt.insert("end", f"{who}: {text}\n\n")
+        chat_txt.configure(state="disabled")
+        chat_txt.see("end")
+
+    def on_chat_send():
+        text = request_var.get().strip()
+        if not text:
+            return
+        append_chat("You", text)
+        set_request(text)
+        last_request_var.set("Last request: " + text)
         request_var.set("")
         # If the station is playing, interrupt the current track so the request
-        # is picked up on the next pass instead of waiting for the whole pass to
-        # finish (run_station only calls take_request() once per pass, and play()
-        # blocks until the pass completes).
+        # is picked up on the next pass instead of waiting for the whole pass
+        # to finish (run_station only calls take_request() once per pass, and
+        # play() blocks until the pass completes).
         if state["playing"]:
             skip_event.set()
+        # Get the DJ's spoken confirmation from the local ollama LLM (nothing
+        # leaves the machine), then append it to the chat so the listener hears
+        # back that the request is being handled.
+        def _reply():
+            try:
+                reply = dj_chat(text, station, model)
+            except Exception as e:
+                print(f"chat reply error: {e}", flush=True)
+                reply = f"You got it — I'll get that on the air next on {station}."
+            root.after(0, lambda: append_chat("DJ", reply))
+        threading.Thread(target=_reply, daemon=True).start()
 
-    ttk.Entry(content, textvariable=request_var, width=50).pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(content, text="request (artist or track to hear next)", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
-    ttk.Button(content, text="Request", command=on_request).pack(pady=(0, 2))
+    ttk.Label(content, text="Chat with the DJ", font=("Helvetica", 10, "bold"),
+              foreground=_TEXT, background=_BG).pack(pady=(8, 2))
+    chat_frame = tk.Frame(content, bg=_BG)
+    chat_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 2))
+    chat_txt = tk.Text(chat_frame, height=8, wrap="word",
+                       background="#1a1a1a", foreground=_TEXT,
+                       insertbackground=_ACCENT, relief="flat",
+                       padx=8, pady=8)
+    chat_scroll = ttk.Scrollbar(chat_frame, command=chat_txt.yview)
+    chat_txt.configure(yscrollcommand=chat_scroll.set)
+    chat_txt.pack(side="left", fill=tk.BOTH, expand=True)
+    chat_scroll.pack(side="right", fill="y")
+    chat_txt.configure(state="disabled")
+    append_chat("DJ", f"Hey, I'm your DJ on {station}. Send me a request — an artist or track you'd like to hear next.")
+
+    req_row = tk.Frame(content, bg=_BG)
+    req_row.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
+    ttk.Entry(req_row, textvariable=request_var, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
+    ttk.Button(req_row, text="Send", command=on_chat_send).pack(side=tk.LEFT)
+    ttk.Label(content, text="Type an artist or track to hear next — the DJ responds and plays it",
+              font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
     last_request_lbl = ttk.Label(content, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
               foreground=_TEXT, background=_BG, wraplength=460,
               justify="center")
