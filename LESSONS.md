@@ -45,3 +45,4 @@
 - [Testing] Do not add `monkeypatch` parameters to tests executed with `python3 test_station.py` directly (pytest fixtures are never injected); instead write them as plain assert functions without fixture args.
 - [Correctness] Do not leave `target_genre` in `ordered_genres` after popping it into the lead position (a later empty-genre fallback raises KeyError); instead filter `ordered_genres` to remove `target_genre` before round-robining.
 - [Test] Do not assert exact list equality on shuffle-dependent genre round-robin output (track order within each genre is randomized); instead compare the lead slice and the remainder with `set()`.
+- [Correctness] Do not change a function's return arity (build_events now returns a 3-tuple `events, t, intro_texts` instead of a 2-tuple) without updating every unpack call site; instead grep all callers and rewrite each `events, _ = f()` as `events, _, _ = f()` so the second value is not silently misread as the third.

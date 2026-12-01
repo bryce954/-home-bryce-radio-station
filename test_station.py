@@ -106,6 +106,75 @@ def test_llm_intro_skips_news_when_disabled():
     assert "Storm warning" not in text
 
 
+class _CannedResp:
+    def __init__(self, text):
+        self._text = text
+
+    def read(self):
+        return json.dumps({"message": {"content": self._text}}).encode()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_llm_intro_receives_intro_memory_to_avoid_repetition():
+    # When intro_memory is provided, the LLM is told not to repeat phrases or
+    # themes from recent intros, so the DJ doesn't sound like a broken record.
+    sent = {}
+
+    def fake_urlopen(req, *a, **k):
+        sent["body"] = json.loads(req.data)["messages"][0]["content"]
+        return _CannedResp("fresh DJ intro about the next song")
+
+    orig = station.urllib.request.urlopen
+    station.urllib.request.urlopen = fake_urlopen
+    try:
+        station.llm_intro("Track.mp3 by Artist - 200s",
+                          {"weather": "sunny", "headlines": []},
+                          "Bryce FM", "llama3.2",
+                          intro_memory=["talk about sunny weather in Portland"])
+    finally:
+        station.urllib.request.urlopen = orig
+    body = sent["body"]
+    assert "Avoid repeating phrases or themes from these recent intros" in body
+    assert "talk about sunny weather in Portland" in body
+
+
+def test_llm_intro_without_intro_memory_has_no_memory_bit():
+    # No recent intros → nothing to avoid repeating, so no memory_bit in prompt.
+    sent = {}
+
+    def fake_urlopen(req, *a, **k):
+        sent["body"] = json.loads(req.data)["messages"][0]["content"]
+        return _CannedResp("intro")
+
+    orig = station.urllib.request.urlopen
+    station.urllib.request.urlopen = fake_urlopen
+    try:
+        station.llm_intro("Track.mp3 by Artist - 200s",
+                          {"weather": "sunny", "headlines": []},
+                          "Bryce FM", "llama3.2")
+    finally:
+        station.urllib.request.urlopen = orig
+    assert "Avoid repeating phrases or themes from these recent intros" not in sent["body"]
+
+
+def test_load_learning_defaults_include_intro_memory_and_artists():
+    # Fresh (or corrupt) learning file yields defaults including intro_memory
+    # and artists so callers can safely .get() them. Point home at an empty dir
+    # so no real ~/.radio_learning.json interferes.
+    with tempfile.TemporaryDirectory() as d:
+        _set_home({}, d)
+        try:
+            assert station.load_learning() == {
+                "tracks": {}, "genres": {}, "intro_memory": [], "artists": {}}
+        finally:
+            station.Path.home = Path.home
+
+
 def test_launch_gui_defaults_news_off():
     # Fresh GUI must start with news off so it never speaks headlines unless
     # the user explicitly clicks the "Play news headlines" checkbox.
@@ -172,7 +241,7 @@ def test_refresh_context_reads_news_callable_each_cycle():
 def test_build_events_station_ids_and_times():
     tracks = [{"path": Path("a.wav"), "name": "a.wav", "beats": [], "duration": 10.0,
                "tempo": 120.0}]
-    events, _ = station.build_events(tracks, ["a.wav"], {}, "Bryce FM", "llama3.2", Path("/tmp"))
+    events, _, _ = station.build_events(tracks, ["a.wav"], {}, "Bryce FM", "llama3.2", Path("/tmp"))
     voices = [e for e in events if e["event_type"] == "voice"]
     assert voices[0]["kind"] == "intro"
 
@@ -191,7 +260,7 @@ def test_tracks_play_to_completion_no_overlap():
         {"path": Path("t1.wav"), "name": "t1.wav", "beats": beats,
          "duration": 10.0, "tempo": 120.0},
     ]
-    events, _ = station.build_events(tracks, ["t0.wav", "t1.wav"], {}, "Bryce FM",
+    events, _, _ = station.build_events(tracks, ["t0.wav", "t1.wav"], {}, "Bryce FM",
                                      "llama3.2", Path("/tmp"), news_enabled=False)
     track_events = [e for e in events if e["event_type"] == "track"]
     assert len(track_events) == 2
@@ -337,7 +406,7 @@ def test_build_events_alternates_intro_and_sweeper():
     tracks = [{"path": Path(f"t{i}.wav"), "name": f"t{i}.wav", "beats": [],
                "duration": 10.0, "tempo": 120.0} for i in range(4)]
     order = [f"t{i}.wav" for i in range(4)]
-    events, _ = station.build_events(tracks, order, {}, "Bryce FM", "llama3.2",
+    events, _, _ = station.build_events(tracks, order, {}, "Bryce FM", "llama3.2",
                                      Path("/tmp"))
     voices = [e for e in events if e["event_type"] == "voice"]
     kinds = [v["kind"] for v in voices]
@@ -446,6 +515,103 @@ def test_record_feedback_counts_plays_skips_and_skips_streak():
         assert learning["skip_streak"] == 0  # a play clears the streak
     finally:
         station.Path.home = orig_home
+
+
+def test_record_feedback_counts_per_artist_plays_and_skips():
+    home = Path(tempfile.mkdtemp()) / "learn_home"
+    home.mkdir()
+    orig_home = station.Path.home
+    station.Path.home = lambda: home
+    try:
+        learning = {}
+        station.record_feedback(learning, "A.mp3", "Punk", "played", artist="The Offspring")
+        station.record_feedback(learning, "A2.mp3", "Punk", "played", artist="The Offspring")
+        station.record_feedback(learning, "B.mp3", "Rock", "skipped", artist="NOFX")
+        assert learning["artists"]["The Offspring"] == {"plays": 2, "skips": 0}
+        assert learning["artists"]["NOFX"] == {"plays": 0, "skips": 1}
+    finally:
+        station.Path.home = orig_home
+
+
+def test_genre_order_deprioritizes_high_skip_artists():
+    # Same genre, two artists: the much-skipped artist's track plays after the
+    # fresher artist's track.
+    learning = {"artists": {
+        "Overplayed Band": {"plays": 0, "skips": 9},
+        "Fresher Band": {"plays": 0, "skips": 0},
+    }}
+    tracks = [
+        {"name": "overplayed.mp3", "genre": "Punk", "artist": "Overplayed Band"},
+        {"name": "fresher.mp3", "genre": "Punk", "artist": "Fresher Band"},
+    ]
+    order = station._genre_order(tracks, learning)
+    assert order.index("fresher.mp3") < order.index("overplayed.mp3")
+
+
+def test_request_is_one_shot_per_pass():
+    # set_request stores it; take_request returns it once then clears it.
+    station.set_request("The Offspring")
+    assert station.take_request() == "The Offspring"
+    assert station.take_request() is None  # consumed, not repeated
+
+
+def test_genre_order_moves_requested_track_to_front():
+    # A conversational request moves matching track(s) to the front of the pass
+    # and is consumed (read via the module-level pending request).
+    station.set_request("offspring")
+    tracks = [
+        {"name": "aaa.mp3", "genre": "Punk", "artist": "Artist A"},
+        {"name": "offspring.mp3", "genre": "Punk", "artist": "The Offspring"},
+        {"name": "zzz.mp3", "genre": "Punk", "artist": "Artist Z"},
+    ]
+    order = station._genre_order(tracks, {})
+    assert order[0] == "offspring.mp3"
+    assert station.take_request() is None  # consumed by _genre_order
+
+
+def test_llm_intro_weaves_album_year_genre_and_previous_track():
+    # The intro prompt carries the song's album, year and genre, and segues from
+    # the previous track in the pass when one is given.
+    sent = {}
+
+    def fake_urlopen(req, *a, **k):
+        sent["body"] = json.loads(req.data)["messages"][0]["content"]
+        return _CannedResp("intro")
+
+    orig = station.urllib.request.urlopen
+    station.urllib.request.urlopen = fake_urlopen
+    try:
+        station.llm_intro("Song.mp3 by The Offspring - from Smash - (1994) - Punk - 200s",
+                          {"weather": "sunny", "headlines": []},
+                          "Bryce FM", "llama3.2",
+                          prev_track="Intro.mp3 by Artist A - from Debut - (1990) - Rock - 180s")
+    finally:
+        station.urllib.request.urlopen = orig
+    body = sent["body"]
+    assert "Smash" in body
+    assert "1994" in body
+    assert "Punk" in body
+    assert "The previous track was Intro.mp3 by Artist A" in body
+    assert "segue smoothly from it" in body
+
+
+def test_llm_intro_without_previous_track_has_no_segue():
+    # No previous track → no segue reference in the prompt.
+    sent = {}
+
+    def fake_urlopen(req, *a, **k):
+        sent["body"] = json.loads(req.data)["messages"][0]["content"]
+        return _CannedResp("intro")
+
+    orig = station.urllib.request.urlopen
+    station.urllib.request.urlopen = fake_urlopen
+    try:
+        station.llm_intro("Song.mp3 by The Offspring - from Smash - (1994) - Punk - 200s",
+                          {"weather": "sunny", "headlines": []},
+                          "Bryce FM", "llama3.2")
+    finally:
+        station.urllib.request.urlopen = orig
+    assert "The previous track was" not in sent["body"]
 
 
 def test_genre_order_weights_by_learning():

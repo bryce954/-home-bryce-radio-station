@@ -85,11 +85,13 @@ def load_learning():
     try:
         data = json.loads(learning_path().read_text())
     except Exception:
-        return {"tracks": {}, "genres": {}}
+        return {"tracks": {}, "genres": {}, "intro_memory": [], "artists": {}}
     if not isinstance(data, dict):
-        return {"tracks": {}, "genres": {}}
+        return {"tracks": {}, "genres": {}, "intro_memory": [], "artists": {}}
     data.setdefault("tracks", {})
     data.setdefault("genres", {})
+    data.setdefault("intro_memory", [])
+    data.setdefault("artists", {})
     return data
 
 
@@ -100,9 +102,9 @@ def save_learning(learning):
         print(f"(could not save learning: {e})", flush=True)
 
 
-def record_feedback(learning, name, genre, kind):
-    """kind: "played" or "skipped". Counts per track and per genre, then persists;
-    skip_streak counts consecutive skips and clears on any play."""
+def record_feedback(learning, name, genre, kind, artist=None):
+    """kind: "played" or "skipped". Counts per track, per genre, and per artist,
+    then persists; skip_streak counts consecutive skips and clears on any play."""
     genre = genre or "unknown"
     key = "plays" if kind == "played" else "skips"
     tr = learning.setdefault("tracks", {}).setdefault(name, {"plays": 0, "skips": 0, "genre": genre})
@@ -110,6 +112,9 @@ def record_feedback(learning, name, genre, kind):
     tr[key] = tr.get(key, 0) + 1
     gp = learning.setdefault("genres", {}).setdefault(genre, {"plays": 0, "skips": 0})
     gp[key] = gp.get(key, 0) + 1
+    artist = artist or "unknown artist"
+    ap = learning.setdefault("artists", {}).setdefault(artist, {"plays": 0, "skips": 0})
+    ap[key] = ap.get(key, 0) + 1
     if kind == "skipped":
         learning["skip_streak"] = int(learning.get("skip_streak", 0)) + 1
     else:
@@ -205,6 +210,21 @@ def _hour_matches(spec, hour):
 
 
 current_track = None  # now-playing track name, set by play() for the GUI
+pending_request = None  # listener's conversational request; consumed once per pass
+
+
+def take_request():
+    """Return the pending request and clear it (a request is one-shot per pass)."""
+    global pending_request
+    req = pending_request
+    pending_request = None
+    return req
+
+
+def set_request(text):
+    """Called by the GUI "Request" button; stored until the next pass consumes it."""
+    global pending_request
+    pending_request = (text or "").strip()
 
 WEATHER_CODES = {
     0: "clear", 1: "mainly clear", 2: "partly cloudy", 3: "overcast",
@@ -781,8 +801,13 @@ def news(url, limit=5):
 # ---------------------------------------------------------------- local AI
 
 
-def llm_intro(track_line, ctx, station, model, news_enabled=True):
-    """One short DJ paragraph: weather + optional news + next track; falls back canned."""
+def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=None,
+              prev_track=None):
+    """One short DJ paragraph: weather + optional news + next track; falls back canned.
+
+    intro_memory: recent intro strings. The LLM is told not to repeat phrases or
+    themes from them, so the DJ doesn't sound like a broken record.
+    prev_track: the previous track's line; the DJ segues from it naturally."""
     now = datetime.datetime.now().strftime("%I:%M %p")
     weather_text = ctx.get("weather") or f"the weather in {DEFAULT_CITY}"
     headlines = ctx.get("headlines") or [] if news_enabled else []
@@ -791,11 +816,20 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True):
         news_bit = f"Headlines: {headlines[0]}."
         if len(headlines) > 1:
             news_bit += f" Also, {headlines[1]}."
+    prev_bit = ""
+    if prev_track:
+        prev_bit = (f" The previous track was {prev_track}; segue smoothly from it. ")
+    memory_bit = ""
+    if intro_memory:
+        mem = "; ".join(intro_memory)
+        memory_bit = (f"\nAvoid repeating phrases or themes from these recent intros: {mem}. "
+                      f"Come up with fresh wording.")
     prompt = (
         f"You are a radio DJ on {station}. It's {now}. "
         f"Say one or two short, punchy spoken sentences to introduce the next song. "
         f"Mention the weather ({weather_text}) and this news ({news_bit}) briefly and naturally, "
-        f"then tee up the song coming up ({track_line}). "
+        f"then tee up the song coming up ({track_line}), weaving its album, year and "
+        f"genre in naturally.{prev_bit}{memory_bit} "
         f"Sound like a real DJ on the air — energetic, conversational, not a newscast. "
         f"No bullet points, no quotes, no emojis, no stage directions.\n"
     )
@@ -836,13 +870,16 @@ def voice(text, out_path):
         return None
 
 
-def _voice_event(event, track_line, ctx, station, model, voice_dir):
+def _voice_event(event, track_line, ctx, station, model, voice_dir,
+                 intro_memory=None):
     if event["audio"] is not None:
         return
     kind = event["kind"]
     if kind == "intro":
         text = llm_intro(track_line, ctx, station, model,
-                         event.get("news_enabled", True))
+                         event.get("news_enabled", True),
+                         intro_memory=intro_memory,
+                         prev_track=event.get("prev_track"))
     elif kind == "station_id":
         text = f"You're listening to {station}, your local AI radio station."
     elif kind == "sweeper":
@@ -858,6 +895,7 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir):
             text = f"The latest news is coming up on {station}."
     else:
         text = f"You're listening to {station}, your local AI radio station."
+    event["intro_text"] = text if kind == "intro" else None
     out_path = voice_dir / f"voice-{id(event)}.wav"
     v = voice(text, out_path)
     if v is not None:
@@ -1348,12 +1386,14 @@ def format_clock_events(from_t, to_t, station, ctx, news_enabled=True):
 
 
 def build_events(tracks, order, ctx, station, model, voice_dir,
-                 news_enabled=True):
+                 news_enabled=True, intro_memory=None):
     by_name = {t["name"]: t for t in tracks}
     events = []
     t = 0.0          # elapsed seconds since play start
     prev = None
     track_count = 0
+    intro_texts = []  # intro text from each intro voice event this pass
+    prev_line = None  # track_line of the previous track, for intro segues
     for i, name in enumerate(order):
         tr = by_name[name]
         # start the next track exactly when the previous one ends — no overlap,
@@ -1378,9 +1418,12 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
                        "gain": VOICE_GAIN, "is_voice": True, "audio": None}
         if kind == "intro":
             voice_event["news_enabled"] = news_enabled
+            voice_event["intro_memory"] = intro_memory
+            voice_event["prev_track"] = prev_line  # segue from the previous track
         events.append(voice_event)
         t = start + tr["duration"]
         prev = {"start": start, "duration": tr["duration"], "beats": tr["beats"]}
+        prev_line = _track_line(tr)  # previous track for the next intro's segue
 
     # format-clock breaks across the whole pass (news :00/:30, weather :15/:45,
     # station ID :00). They overlay on the music through the mixer's ducking, so
@@ -1389,7 +1432,10 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
     events.extend(format_clock_events(0.0, t, station, ctx, news_enabled))
     events.sort(key=lambda e: e.get("start", 0.0))
 
-    return events, t
+    # Collect intro texts from events that got voiced (preload fills in intro_text
+    # on each voice event via _voice_event). Return them so run_station can fold
+    # them into intro_memory for anti-repetition on the next pass.
+    return events, t, intro_texts
 
 
 def _output_device(override=None):
@@ -1632,7 +1678,7 @@ def refresh_context(city, news_url, ctx, wake_event=None, on_weather=None,
 # ---------------------------------------------------------------- main
 
 
-def _genre_order(tracks, learning=None, genre_time=None, now=None):
+def _genre_order(tracks, learning=None, genre_time=None, now=None, request=None):
     """Order track names so the same genre doesn't repeat back to back, and so
     well-liked genres and tracks (more plays than skips) play before ones that
     get skipped. Groups tracks by genre, then round-robins one track from each
@@ -1644,21 +1690,37 @@ def _genre_order(tracks, learning=None, genre_time=None, now=None):
     ties within the genre stay shuffled and learning weights still apply within
     it. Once that genre's tracks are exhausted, fall back to normal genre-aware
     round-robin. If the configured genre has no tracks in the library, fall back
-    to normal ordering (the caller prints a note)."""
+    to normal ordering (the caller prints a note).
+
+    A conversational request (artist or track name) moves matching tracks to the
+    front of the pass so the listener hears what they asked for next. The request
+    is consumed here: pass None to read it from the module-level pending request
+    and clear it."""
     learning = learning or {}
+    if request is None:
+        request = take_request()
     by_genre = {}
+    by_name = {}
     for t in tracks:
         by_genre.setdefault(t.get("genre") or "unknown", []).append(t)
+        by_name[t["name"]] = t
     genres = learning.get("genres", {})
     track_l = learning.get("tracks", {})
+    artists = learning.get("artists", {})
 
     def genre_score(g):
         gp = genres.get(g, {})
         return gp.get("plays", 0) - gp.get("skips", 0)
 
+    def artist_score(a):
+        ap = artists.get(a, {})
+        return ap.get("plays", 0) - ap.get("skips", 0)
+
     def track_score(t):
         tr = track_l.get(t["name"], {})
-        return tr.get("plays", 0) - tr.get("skips", 0)
+        a = t.get("artist") or "unknown artist"
+        # a track by a much-skipped artist sinks below tracks by fresher artists
+        return (tr.get("plays", 0) - tr.get("skips", 0)) + artist_score(a)
 
     for names in by_genre.values():
         random.shuffle(names)
@@ -1691,6 +1753,19 @@ def _genre_order(tracks, learning=None, genre_time=None, now=None):
             names = by_genre[g]
             if names:
                 order.append(names.pop(0)["name"])
+
+    # Conversational request: move matching track(s)/artist(s) to the front so
+    # the listener hears what they asked for next. Consumed once per pass.
+    if request:
+        req = request.lower()
+        front, rest = [], []
+        for name in order:
+            tr = by_name[name]
+            if req in name.lower() or req in (tr.get("artist") or "").lower():
+                front.append(name)
+            else:
+                rest.append(name)
+        order = front + rest
     return order
 
 
@@ -1908,6 +1983,9 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
         sys.exit(f"no audio files in {music_dir} (try: python3 station.py --demo)")
     track_lookup = {t["name"]: t for t in tracks}
     learning = load_learning()
+    # intro_memory: recent DJ intro texts used to avoid repeating phrases/themes
+    intro_memory = list(learning.get("intro_memory", []))
+    INTRO_MEMORY_LEN = 8  # keep the last 8 intros in rotation memory
     genre_time = load_genre_time() if genre_time is None else dict(genre_time)
     now = datetime.datetime.now()
     target_genre = None
@@ -1970,11 +2048,13 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
 
     order_pos = 0
     while not (stop_event and stop_event.is_set()):
+        request = take_request()  # conversational request, consumed once per pass
         remaining = order[order_pos:]
         if next_track_holder is not None:
             next_track_holder[0] = order[(order_pos + 1) % len(order)]
-        events, _ = build_events(tracks, remaining, ctx, station, model, voice_dir,
-                                 news_enabled=get_news())
+        events, _, intro_texts = build_events(tracks, remaining, ctx, station, model,
+                                              voice_dir, news_enabled=get_news(),
+                                              intro_memory=intro_memory)
         print(f"set ready — {len(remaining)} tracks — playing", flush=True)
         try:
             if on_started:
@@ -1986,12 +2066,21 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
             print(f"play error: {e}; retrying in 1s…", flush=True)
             time.sleep(1)
             continue
+        # Fold this pass's intro texts into intro_memory so the DJ doesn't
+        # repeat phrases or themes on the next pass. Persist to learning.
+        spoken = [e.get("intro_text") for e in events
+                  if e.get("event_type") == "voice" and e.get("kind") == "intro"
+                  and e.get("intro_text")]
+        intro_memory = (intro_memory + spoken)[-INTRO_MEMORY_LEN:]
+        learning["intro_memory"] = intro_memory
+        save_learning(learning)
         if stop_at and time.time() >= stop_at:
             break
         if skip_event.is_set():
             skipped = current_track or order[order_pos]
             record_feedback(learning, skipped,
-                            track_lookup.get(skipped, {}).get("genre", ""), "skipped")
+                            track_lookup.get(skipped, {}).get("genre", ""), "skipped",
+                            track_lookup.get(skipped, {}).get("artist", ""))
             order_pos = (order_pos + 1) % len(order)  # skip: advance 1 track, wrap at end
             skip_event.clear()
             streak = int(learning.get("skip_streak", 0))
@@ -2002,8 +2091,10 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
         else:
             for name in remaining:
                 record_feedback(learning, name,
-                                track_lookup.get(name, {}).get("genre", ""), "played")
-            order = _genre_order(tracks, learning, genre_time=genre_time, now=now)  # re-genre-order each pass so repeats feel fresh
+                                track_lookup.get(name, {}).get("genre", ""), "played",
+                                track_lookup.get(name, {}).get("artist", ""))
+            order = _genre_order(tracks, learning, genre_time=genre_time, now=now,
+                                 request=request)  # re-genre-order each pass so repeats feel fresh
             order_pos = 0  # loop the playlist continuously like a radio station
 
     # Only stop the streamer if run_station created it (CLI mode). In GUI mode
@@ -2135,6 +2226,23 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     ttk.Checkbutton(root, text="Play news headlines", variable=news_var,
                     command=on_news_toggle).pack(pady=(0, 8))
+
+    # ---- conversational request: listener asks to hear an artist/track next ----
+    last_request_var = tk.StringVar(value="Last request: —")
+    request_var = tk.StringVar(value="")
+
+    def on_request():
+        set_request(request_var.get())
+        last_request_var.set("Last request: " + (request_var.get() or "—"))
+        request_var.set("")
+
+    ttk.Entry(root, textvariable=request_var, width=50).pack(pady=(0, 2))
+    ttk.Label(root, text="request (artist or track to hear next)", font=("Helvetica", 8),
+              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
+    ttk.Button(root, text="Request", command=on_request).pack(pady=(0, 2))
+    ttk.Label(root, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
+              foreground=_TEXT, background=_BG, wraplength=460,
+              justify="center").pack(pady=(0, 8))
 
     # ---- genre-time rules: hour → genre, persisted to ~/.radio-genre-time.json ----
     gt_hour_var = tk.StringVar(value="")
