@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Assert-based self-checks for station.py — runs without network, audio, or ollama."""
 
+import datetime
 import json
 import os
 import sys
@@ -386,6 +387,456 @@ def test_show_error_does_not_create_second_tk():
         root.destroy()
 
 
+def test_make_metadata_contains_stream_title():
+    meta = station.SimpleStreamer._make_metadata("The Offspring - Cocktail.mp3")
+    # ICY metadata: 1-byte block-count + "StreamTitle='...';" padded to 16-byte boundary.
+    # The length byte counts 16-byte blocks of DATA only; it is not part of the padding.
+    assert meta[0] >= 1
+    text = meta[1:].rstrip(b"\x00").decode("latin-1")
+    assert text == "StreamTitle='The Offspring - Cocktail.mp3';"
+    assert meta[0] == (len(meta) - 1) // 16
+    assert (len(meta) - 1) % 16 == 0  # data portion is a multiple of 16 bytes
+
+
+def test_make_metadata_truncates_long_title():
+    long_title = "A" * 300
+    meta = station.SimpleStreamer._make_metadata(long_title)
+    text = meta[1:].rstrip(b"\x00").decode("latin-1")
+    assert text.startswith("StreamTitle='")
+    assert text.endswith("...';")
+    assert len(text) <= 255  # fits in one ICY metadata block (255 content bytes)
+    assert meta[0] == (len(meta) - 1) // 16
+    assert (len(meta) - 1) % 16 == 0
+
+
+def test_make_metadata_empty_title():
+    meta = station.SimpleStreamer._make_metadata("")
+    text = meta[1:].rstrip(b"\x00").decode("latin-1")
+    assert text == "StreamTitle='';"
+    assert len(meta) % 16 == 0
+
+
+def test_make_metadata_strips_smart_quotes():
+    # ICY metadata is latin-1; smart quotes must be stripped, never crash.
+    meta = station.SimpleStreamer._make_metadata("Oasis - Hello (‘Live’).mp3")
+    text = meta[1:].rstrip(b"\x00").decode("latin-1")
+    assert "‘" not in text and "’" not in text
+    assert text == "StreamTitle='Oasis - Hello (Live).mp3';"
+    assert len(meta) % 16 == 0
+
+
+def test_record_feedback_counts_plays_skips_and_skips_streak():
+    home = Path(tempfile.mkdtemp()) / "learn_home"
+    home.mkdir()
+    orig_home = station.Path.home
+    station.Path.home = lambda: home
+    try:
+        learning = {}
+        station.record_feedback(learning, "A.mp3", "Punk", "played")
+        station.record_feedback(learning, "A.mp3", "Punk", "played")
+        station.record_feedback(learning, "B.mp3", "Rock", "skipped")
+        station.record_feedback(learning, "C.mp3", "Punk", "skipped")
+        assert learning["tracks"]["A.mp3"] == {"plays": 2, "skips": 0, "genre": "Punk"}
+        assert learning["tracks"]["B.mp3"] == {"plays": 0, "skips": 1, "genre": "Rock"}
+        assert learning["tracks"]["C.mp3"] == {"plays": 0, "skips": 1, "genre": "Punk"}
+        assert learning["genres"]["Punk"] == {"plays": 2, "skips": 1}
+        assert learning["genres"]["Rock"] == {"plays": 0, "skips": 1}
+        assert learning["skip_streak"] == 2  # two skips in a row at the end
+        station.record_feedback(learning, "D.mp3", "Jazz", "played")
+        assert learning["skip_streak"] == 0  # a play clears the streak
+    finally:
+        station.Path.home = orig_home
+
+
+def test_genre_order_weights_by_learning():
+    home = Path(tempfile.mkdtemp()) / "learn_home"
+    home.mkdir()
+    orig_home = station.Path.home
+    station.Path.home = lambda: home
+    try:
+        learning = {"genres": {"Punk": {"plays": 5, "skips": 0},
+                               "Jazz": {"plays": 0, "skips": 5}},
+                    "tracks": {}}
+        tracks = [
+            {"path": Path("j1.wav"), "name": "j1.wav", "genre": "Jazz"},
+            {"path": "p1.wav", "name": "p1.wav", "genre": "Punk"},
+            {"path": "p2.wav", "name": "p2.wav", "genre": "Punk"},
+        ]
+        order = station._genre_order(tracks, learning)
+        assert order[1] == "j1.wav", order  # Jazz second (lower genre score)
+        assert set(order[::2]) == {"p1.wav", "p2.wav"}, order  # Punk at positions 0 and 2
+        assert len(order) == 3
+        # learning not mutated by ordering
+        assert learning["genres"]["Punk"] == {"plays": 5, "skips": 0}
+    finally:
+        station.Path.home = orig_home
+
+
+def test_add_music_prompt_thin_library():
+    prompt = station.add_music_prompt(
+        [{"path": "a.wav", "name": "a.wav", "artist": "The Offspring", "genre": "Punk"}],
+        {})
+    assert prompt is not None
+    assert "1 track" in prompt
+
+
+def test_add_music_prompt_dominant_genre_names_underrepresented():
+    tracks = [
+        {"path": f"p{i}.wav", "name": f"p{i}.wav", "artist": "The Offspring", "genre": "Punk"}
+        for i in range(6)
+    ] + [
+        {"path": "r1.wav", "name": "r1.wav", "artist": "Fleet Foxes", "genre": "Rock"},
+        {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
+    ]
+    prompt = station.add_music_prompt(tracks, {"skip_streak": 0})
+    assert prompt is not None
+    assert "Punk" in prompt
+    assert "Rock" in prompt or "Jazz" in prompt  # under-represented genres named
+
+
+def test_add_music_prompt_skip_streak_triggers():
+    tracks = [
+        {"path": f"t{i}.wav", "name": f"t{i}.wav", "artist": "The Offspring", "genre": "Punk"}
+        for i in range(6)
+    ] + [
+        {"path": "r1.wav", "name": "r1.wav", "artist": "Fleet Foxes", "genre": "Rock"},
+    ]
+    prompt = station.add_music_prompt(tracks, {"skip_streak": 3})
+    assert prompt is not None
+    assert "3 skips in a row" in prompt
+
+
+def test_add_music_prompt_healthy_library_is_none():
+    tracks = [
+        {"path": f"t{i}.wav", "name": f"t{i}.wav", "artist": f"Artist {i}", "genre": f"Genre {i % 3}"}
+        for i in range(9)
+    ]
+    assert station.add_music_prompt(tracks, {"skip_streak": 0}) is None
+
+
+def test_library_summary_counts_genres_and_artists():
+    tracks = [
+        {"path": "a.wav", "name": "a.wav", "artist": "The Offspring", "genre": "Punk"},
+        {"path": "b.wav", "name": "b.wav", "artist": "The Offspring", "genre": "Punk"},
+        {"path": "c.wav", "name": "c.wav", "artist": "Miles Davis", "genre": "Jazz"},
+    ]
+    s = station.library_summary(tracks)
+    assert s["n"] == 3
+    assert s["genre_counts"] == {"Punk": 2, "Jazz": 1}
+    assert s["artist_counts"] == {"The Offspring": 2, "Miles Davis": 1}
+    assert "Jazz" not in s["missing"]  # present
+    assert "Rock" in s["missing"]      # in catalog, not in library
+
+
+def test_suggest_downloads_expands_what_is_played_first():
+    # Suggestions should prioritize genres already in the crates (what the
+    # station plays) over genres the library lacks.
+    tracks = [
+        {"path": f"j{i}.wav", "name": f"j{i}.wav", "artist": "Miles Davis", "genre": "Jazz"}
+        for i in range(2)
+    ] + [
+        {"path": "r1.wav", "name": "r1.wav", "artist": "The Beatles", "genre": "Rock"},
+    ]
+    suggs = station.suggest_downloads(tracks, {})
+    assert suggs, "should suggest something"
+    # Present genres come before missing ones
+    first_two = {s["genre"] for s in suggs[:2]}
+    assert first_two == {"Jazz", "Rock"}, suggs  # both present genres first
+
+
+class _FakeMutagenFile:
+    def __init__(self, path, easy=True):
+        self.path = str(path)
+        self.sets = {}
+        self.saved = False
+    def __setitem__(self, k, v):
+        self.sets[k] = v
+    def get(self, k, default=None):
+        return self.sets.get(k, default)
+    def save(self):
+        self.saved = True
+
+
+def test_write_meta_writes_id3_fields_and_saves():
+    orig_file = station.mutagen.File
+    fake_holder = {}
+    def make_fake(path, easy=True):
+        f = _FakeMutagenFile(path)
+        fake_holder["f"] = f
+        return f
+    station.mutagen.File = make_fake
+    try:
+        p = type("P", (), {"name": "Song.mp3"})()
+        assert station.write_meta(p, {
+            "artist": "The Offspring",
+            "title": "Self Esteem",
+            "album": "Smash",
+            "year": "1994",
+            "genre": "Punk",
+        }) is True
+        f = fake_holder["f"]
+        assert f.saved, "mutagen save() should be called"
+        assert f.sets["artist"] == "The Offspring"
+        assert f.sets["title"] == "Self Esteem"
+        assert f.sets["album"] == "Smash"
+        assert f.sets["date"] == "1994"
+        assert f.sets["genre"] == "Punk"
+    finally:
+        station.mutagen.File = orig_file
+
+
+def test_write_meta_returns_false_when_mutagen_fails():
+    orig_file = station.mutagen.File
+    station.mutagen.File = lambda path, easy=True: (_ for _ in ()).throw(
+        Exception("no mutagen"))
+    try:
+        p = type("P", (), {"name": "Song.mp3"})()
+        assert station.write_meta(p, {"artist": "The Offspring"}) is False
+    finally:
+        station.mutagen.File = orig_file
+    # missing genres come after present ones
+    missing = [s["genre"] for s in suggs[2:]]
+    assert "Jazz" not in missing
+    assert "Rock" not in missing
+    for s in suggs:
+        assert s["artist"] and s["album"] and s["reason"]
+
+
+def test_suggest_downloads_thin_present_genre_before_well_represented():
+    # A genre with 1 track should be suggested before a genre with many tracks.
+    tracks = [
+        {"path": f"p{i}.wav", "name": f"p{i}.wav", "artist": "The Offspring", "genre": "Punk"}
+        for i in range(6)
+    ] + [
+        {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
+    ]
+    suggs = station.suggest_downloads(tracks, {})
+    assert suggs
+    assert suggs[0]["genre"] == "Jazz", suggs  # thin present genre (1 track) first
+    # Punk (well represented) may not fit within limit=6 after missing genres
+    # fill the rest, so don't require it — just confirm Jazz beats it.
+    punk_positions = [i for i, s in enumerate(suggs) if s["genre"] == "Punk"]
+    if punk_positions:
+        assert punk_positions[0] > 0, "Jazz (thin) should come before Punk (well represented)"
+
+
+def test_suggest_downloads_still_fills_missing_genres():
+    # Missing genres still get suggested after present ones.
+    tracks = [
+        {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
+    ]
+    suggs = station.suggest_downloads(tracks, {})
+    assert suggs
+    genres = [s["genre"] for s in suggs]
+    assert "Jazz" in genres  # present genre suggested
+    assert any(g not in {"Jazz"} for g in genres)  # plus missing genres
+
+
+def test_suggest_downloads_empty_library():
+    assert station.suggest_downloads([], {}) == []
+
+
+def test_crate_report_mentions_track_count():
+    tracks = [
+        {"path": "a.wav", "name": "a.wav", "artist": "The Offspring", "genre": "Punk"},
+    ]
+    report = station.crate_report(tracks, {})
+    assert "1 track" in report
+    assert "Suggested to download:" in report
+
+
+def test_parse_hour_spec_single_and_range():
+    assert station._parse_hour_spec("20") == (20, 20)
+    assert station._parse_hour_spec("8-10") == (8, 10)
+    assert station._parse_hour_spec("0") == (0, 0)
+    assert station._parse_hour_spec("23") == (23, 23)
+
+
+def test_parse_hour_spec_rejects_bad_hours():
+    for bad in ["", "24", "-1", "10-8", "abc", "8-10-12", "8-"]:
+        try:
+            station._parse_hour_spec(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {bad!r}")
+
+
+def test_hour_matches():
+    assert station._hour_matches("20", 20)
+    assert not station._hour_matches("20", 19)
+    assert station._hour_matches("8-10", 8)
+    assert station._hour_matches("8-10", 10)
+    assert not station._hour_matches("8-10", 7)
+    assert not station._hour_matches("8-10", 11)
+
+
+def test_genre_time_persistence_round_trip():
+    home = Path(tempfile.mkdtemp()) / "gthome"
+    home.mkdir()
+    orig_home = station.Path.home
+    station.Path.home = lambda: home
+    try:
+        assert station.load_genre_time() == {}
+        station.save_genre_time({"8": "Classical", "20": "Blues", "9": "Jazz"})
+        gt = station.load_genre_time()
+        assert gt == {"8": "Classical", "20": "Blues", "9": "Jazz"}
+        station.save_genre_time({})
+        assert station.load_genre_time() == {}
+    finally:
+        station.Path.home = orig_home
+
+
+def test_genre_order_prioritizes_rule_genre():
+    learning = {"genres": {}, "tracks": {}}
+    tracks = [
+        {"path": Path("c1.wav"), "name": "c1.wav", "genre": "Classical"},
+        {"path": Path("c2.wav"), "name": "c2.wav", "genre": "Classical"},
+        {"path": Path("j1.wav"), "name": "j1.wav", "genre": "Jazz"},
+        {"path": Path("r1.wav"), "name": "r1.wav", "genre": "Rock"},
+    ]
+    gt = {"20": "Classical"}
+    order = station._genre_order(tracks, learning, genre_time=gt,
+                                 now=datetime.datetime(2026, 1, 1, 20, 0))
+    assert set(order[:2]) == {"c1.wav", "c2.wav"}, order  # Classical leads at 20:00
+    assert set(order[2:]) == {"j1.wav", "r1.wav"}, order  # then normal round-robin
+    assert set(order) == {"c1.wav", "c2.wav", "j1.wav", "r1.wav"}
+
+
+def test_genre_order_no_rule_gives_normal_ordering():
+    learning = {"genres": {}, "tracks": {}}
+    tracks = [
+        {"path": Path("j1.wav"), "name": "j1.wav", "genre": "Jazz"},
+        {"path": Path("r1.wav"), "name": "r1.wav", "genre": "Rock"},
+    ]
+    order = station._genre_order(tracks, learning, genre_time={},
+                                 now=datetime.datetime(2026, 1, 1, 12, 0))
+    assert set(order) == {"j1.wav", "r1.wav"}
+    assert len(order) == 2
+
+
+def test_genre_order_unknown_genre_falls_back():
+    learning = {"genres": {}, "tracks": {}}
+    tracks = [
+        {"path": Path("j1.wav"), "name": "j1.wav", "genre": "Jazz"},
+        {"path": Path("r1.wav"), "name": "r1.wav", "genre": "Rock"},
+    ]
+    gt = {"20": "Blues"}  # no Blues tracks in library
+    order = station._genre_order(tracks, learning, genre_time=gt,
+                                 now=datetime.datetime(2026, 1, 1, 20, 0))
+    assert set(order) == {"j1.wav", "r1.wav"}
+    assert len(order) == 2
+
+
+def test_load_genre_time_ignores_malformed_file():
+    home = Path(tempfile.mkdtemp()) / "gthome2"
+    home.mkdir()
+    orig_home = station.Path.home
+    station.Path.home = lambda: home
+    try:
+        (home / ".radio-genre-time.json").write_text("{not json")
+        assert station.load_genre_time() == {}
+        (home / ".radio-genre-time.json").write_text(json.dumps([1, 2, 3]))
+        assert station.load_genre_time() == {}
+    finally:
+        station.Path.home = orig_home
+
+
+# test runner moved to end of file (after all test function definitions)
+
+
+def test_infer_genre_maps_known_artists():
+    assert station.infer_genre("Bloodhound Gang") == "Hip Hop"
+    assert station.infer_genre("Foo Fighters") == "Rock"
+    assert station.infer_genre("MxPx") == "Punk"
+    assert station.infer_genre("NOFX") == "Punk"
+    assert station.infer_genre("The Offspring") == "Punk"
+    assert station.infer_genre("Daft Punk") == "Electronic"
+    assert station.infer_genre("Miles Davis") == "R&B"
+    assert station.infer_genre("Johnny Cash") == "Country"
+    assert station.infer_genre("Bob Marley & The Wailers") == "Reggae"
+    assert station.infer_genre("Mozart") == "Classical"
+    assert station.infer_genre("The Blues Brothers") == "Blues"
+    assert station.infer_genre("Buena Vista Social Club") == "Latin"
+    assert station.infer_genre("Totally Unknown Artist XYZ") == ""
+    assert station.infer_genre("") == ""
+    assert station.infer_genre(None) == ""
+
+
+def test_filename_meta_parses_artist_title():
+    from pathlib import Path
+    assert station.filename_meta(Path("Foo Fighters - Everlong.mp3")) == {
+        "artist": "Foo Fighters", "title": "Everlong"}
+    assert station.filename_meta(Path("Rush - Limelight.mp3")) == {
+        "artist": "Rush", "title": "Limelight"}
+    assert station.filename_meta(Path("Miles Davis ~ So What.mp3")) == {
+        "artist": "Miles Davis", "title": "So What"}
+    assert station.filename_meta(Path(" - Johnny Cash - Folsom Prison Blues.mp3")) == {
+        "artist": "Johnny Cash", "title": "Folsom Prison Blues"}
+    # no separators → just a title, no artist
+    assert station.filename_meta(Path("Bloodhoundgangtheroof.mp3")) == {
+        "title": "Bloodhoundgangtheroof"}
+
+
+def _monkeypatch(monkeypath, name, fake):
+    orig = getattr(station, name)
+    setattr(station, name, fake)
+    monkeypath.append((name, orig))
+
+
+def _restore(monkeypath):
+    for name, orig in reversed(monkeypath):
+        setattr(station, name, orig)
+
+
+def test_lookup_track_musicbrainz_overrides_hints():
+    # artist not in hint table → filename gives no genre; MusicBrainz supplies it
+    calls = []
+
+    def fake_search(artist, title):
+        calls.append((artist, title))
+        if (artist, title) == ("Some Unknown Artist", "Some Song"):
+            return {"artist": "Some Unknown Artist", "title": "Some Song",
+                    "album": "Some Album", "year": "2020", "genre": "Indie"}
+        return None
+
+    monkeypath = []
+    _monkeypatch(monkeypath, "search_mb", fake_search)
+    _monkeypatch(monkeypath, "llm_parse_filename", lambda fn: None)
+    try:
+        result = station.lookup_track(Path("Some Unknown Artist - Some Song.mp3"))
+    finally:
+        _restore(monkeypath)
+    assert calls == [("Some Unknown Artist", "Some Song")]
+    assert result["artist"] == "Some Unknown Artist"
+    assert result["title"] == "Some Song"
+    assert result["album"] == "Some Album"
+    assert result["year"] == "2020"
+    assert result["genre"] == "Indie"
+    assert result["source"] == "musicbrainz"
+
+
+def test_lookup_track_llm_fallback_parses_messy_name():
+    # filename parser can't split it, MusicBrainz has nothing → local AI parses it
+    def fake_search(artist, title):
+        return None
+
+    def fake_llm(filename):
+        assert filename == "Bloodhoundgangtheroof.mp3"
+        return {"artist": "Bloodhound Gang", "title": "The Roof"}
+
+    monkeypath = []
+    _monkeypatch(monkeypath, "search_mb", fake_search)
+    _monkeypatch(monkeypath, "llm_parse_filename", fake_llm)
+    try:
+        result = station.lookup_track(Path("Bloodhoundgangtheroof.mp3"))
+    finally:
+        _restore(monkeypath)
+    assert result["artist"] == "Bloodhound Gang"
+    assert result["title"] == "The Roof"
+    assert result["source"] == "llm"
+
+
 if __name__ == "__main__":
     test_default_music_dir_picks_existing_folder()
     test_default_music_dir_falls_back_to_music()
@@ -404,4 +855,28 @@ if __name__ == "__main__":
     test_wake_event_path_skips_time_sleep()
     test_no_wake_event_uses_time_sleep()
     test_current_track_anchored_to_stream_open_not_play_call()
+    test_record_feedback_counts_plays_skips_and_skips_streak()
+    test_genre_order_weights_by_learning()
+    test_add_music_prompt_thin_library()
+    test_add_music_prompt_dominant_genre_names_underrepresented()
+    test_add_music_prompt_skip_streak_triggers()
+    test_add_music_prompt_healthy_library_is_none()
+    test_library_summary_counts_genres_and_artists()
+    test_suggest_downloads_expands_what_is_played_first()
+    test_suggest_downloads_thin_present_genre_before_well_represented()
+    test_suggest_downloads_still_fills_missing_genres()
+    test_suggest_downloads_empty_library()
+    test_crate_report_mentions_track_count()
+    test_parse_hour_spec_single_and_range()
+    test_parse_hour_spec_rejects_bad_hours()
+    test_hour_matches()
+    test_genre_time_persistence_round_trip()
+    test_genre_order_prioritizes_rule_genre()
+    test_genre_order_no_rule_gives_normal_ordering()
+    test_genre_order_unknown_genre_falls_back()
+    test_load_genre_time_ignores_malformed_file()
+    test_infer_genre_maps_known_artists()
+    test_filename_meta_parses_artist_title()
+    test_lookup_track_musicbrainz_overrides_hints()
+    test_lookup_track_llm_fallback_parses_messy_name()
     print("all station.py tests passed")

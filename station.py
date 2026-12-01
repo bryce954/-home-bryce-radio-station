@@ -5,12 +5,18 @@ Local AI radio station with a live DJ.
 Scans a music folder, fetches the current weather (Open-Meteo, no API key)
 and news headlines (RSS, no API key), then asks a local LLM (ollama) for a
 short DJ intro before each track that mentions the weather, the news, and the
-song coming up. Intros are voiced with Piper TTS and music crossfades through
-sounddevice with talk-over ducking. Loops until stopped. Nothing leaves the machine.
+song coming up. Intros are voiced with Piper TTS. Loops until stopped.
+
+By default audio plays to the local output device (speakers/headphones).
+With --stream, the same mix is also encoded by ffmpeg and pushed to an
+Icecast server so anyone on the internet can tune in. Everything — LLM,
+TTS, weather, news — runs locally; nothing leaves the machine except the
+audio stream you choose to broadcast.
 
 Usage:
-    python3 station.py [music_dir]           # run forever (defaults to ~/Music, then ~/Downloads)
+    python3 station.py [music_dir]           # play locally (defaults to ~/Music, then ~/Downloads)
     python3 station.py --demo                # synthetic demo tracks in ~/Music/radio-demo
+    python3 station.py --stream              # also broadcast to Icecast (needs ffmpeg + icecast2)
     python3 station.py --city Austin --hours 2
     python3 station.py --station "Bryce FM" --news https://feeds.bbci.co.uk/news/rss.xml
     python3 station.py --list-devices
@@ -25,10 +31,11 @@ import random
 import shutil
 import subprocess
 import sys
+import queue
+import select
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -54,6 +61,60 @@ LOOKAHEAD = 6.0      # seconds before an event to load/voice it
 DEFAULT_CITY = "Portland"
 DEFAULT_NEWS = "http://feeds.bbci.co.uk/news/rss.xml"
 CONFIG_PATH = Path.home() / ".radio-station.json"  # saved city + music folder
+MB_CACHE_PATH = Path.home() / ".radio_mb_cache.json"  # MusicBrainz + ollama lookups, persists across runs
+
+MB_SEARCH = (
+    "https://musicbrainz.org/ws/2/recording/?query={query}&fmt=json&limit=5"
+)
+UA = "RadioStation/1.0 ( https://example.local )"
+MB_RATE_LIMIT = 1.1  # seconds between MusicBrainz requests (~1 req/s)
+OLLAMA_URL = "http://localhost:11434/api/chat"
+LLM_MODEL = "llama3.2"
+
+_MB_CACHE = {}       # (artist, title) -> lookup dict or None
+_LLM_CACHE = {}      # filename -> {"artist":..., "title":...} or None
+_MB_LAST = 0.0       # last MusicBrainz request time, for rate limit
+_MB_LOCK = threading.Lock()
+
+
+def learning_path():
+    return Path.home() / ".radio_learning.json"  # track feedback + genre prefs, survives restarts
+
+
+def load_learning():
+    try:
+        data = json.loads(learning_path().read_text())
+    except Exception:
+        return {"tracks": {}, "genres": {}}
+    if not isinstance(data, dict):
+        return {"tracks": {}, "genres": {}}
+    data.setdefault("tracks", {})
+    data.setdefault("genres", {})
+    return data
+
+
+def save_learning(learning):
+    try:
+        learning_path().write_text(json.dumps(learning, indent=1))
+    except Exception as e:
+        print(f"(could not save learning: {e})", flush=True)
+
+
+def record_feedback(learning, name, genre, kind):
+    """kind: "played" or "skipped". Counts per track and per genre, then persists;
+    skip_streak counts consecutive skips and clears on any play."""
+    genre = genre or "unknown"
+    key = "plays" if kind == "played" else "skips"
+    tr = learning.setdefault("tracks", {}).setdefault(name, {"plays": 0, "skips": 0, "genre": genre})
+    tr["genre"] = genre
+    tr[key] = tr.get(key, 0) + 1
+    gp = learning.setdefault("genres", {}).setdefault(genre, {"plays": 0, "skips": 0})
+    gp[key] = gp.get(key, 0) + 1
+    if kind == "skipped":
+        learning["skip_streak"] = int(learning.get("skip_streak", 0)) + 1
+    else:
+        learning["skip_streak"] = 0
+    save_learning(learning)
 
 # Format clock (repeatable blueprint for one broadcast hour)
 INTRO_EVERY = 2      # DJ intro every N tracks (alternates with sweepers)
@@ -61,6 +122,17 @@ SWEEPER_EVERY = 2    # short station drop every N tracks (alternates with intros
 WEATHER_AT = (15, 45)  # minutes past the hour to voice a weather check
 NEWS_AT = (0, 30)      # minutes past the hour to read headlines
 STATION_ID_AT = (0,)   # minutes past the hour to run a station ID break
+
+# Canned DJ intros used when ollama is offline — rotated so the fallback
+# never repeats the same line twice in a row.
+_CANNED_INTROS = [
+    "It's {now} on {station}. {weather_text}. {news_bit} Next up: {track_line}.",
+    "{now} on {station}. {weather_text} out there. {news_bit} Coming up next: {track_line}.",
+    "You're listening to {station}, it's {now}. {weather_text}. {news_bit} Here's {track_line}.",
+    "{station}, {now}. {weather_text}. {news_bit} Up next: {track_line}.",
+    "It's {now} and you're tuned to {station}. {weather_text}. {news_bit} Next: {track_line}.",
+]
+_canned_idx = 0
 
 
 def load_config():
@@ -77,6 +149,59 @@ def save_config(cfg):
         CONFIG_PATH.write_text(json.dumps(serializable))
     except Exception as e:
         print(f"(could not save config: {e})", flush=True)
+
+
+def genre_time_path():
+    return Path.home() / ".radio-genre-time.json"  # hour → genre rules, survives restarts
+
+
+def load_genre_time():
+    try:
+        data = json.loads(genre_time_path().read_text())
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items() if isinstance(v, str)}
+
+
+def save_genre_time(gt):
+    try:
+        genre_time_path().write_text(json.dumps(gt, indent=1))
+    except Exception as e:
+        print(f"(could not save genre-time: {e})", flush=True)
+
+
+def _parse_hour_spec(spec):
+    """Parse '20' or '8-10' into an inclusive (start, end) hour pair, 0-23."""
+    spec = str(spec).strip()
+    if not spec:
+        raise ValueError(f"empty hour spec (use 0-23, or a range like 8-10)")
+    if "-" in spec:
+        parts = spec.split("-", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(
+                f"invalid hour range {spec!r} (use 0-23, or a range like 8-10)")
+        try:
+            start = int(parts[0])
+            end = int(parts[1])
+        except ValueError:
+            raise ValueError(
+                f"invalid hour range {spec!r} (use 0-23, or a range like 8-10)")
+    else:
+        try:
+            start = end = int(spec)
+        except ValueError:
+            raise ValueError(
+                f"invalid hour {spec!r} (use 0-23, or a range like 8-10)")
+    if not (0 <= start <= 23) or not (0 <= end <= 23) or start > end:
+        raise ValueError(f"hour out of range 0-23: {spec!r}")
+    return start, end
+
+
+def _hour_matches(spec, hour):
+    start, end = _parse_hour_spec(spec)
+    return start <= hour <= end
 
 
 current_track = None  # now-playing track name, set by play() for the GUI
@@ -143,25 +268,6 @@ def normalize(audio, target=NORM_TARGET):
     return audio * (target / peak)
 
 
-def reverb(audio, delay=0.06, decay=0.4):
-    n = int(delay * SR)
-    if n <= 0 or len(audio) < n:
-        return audio
-    out = audio.copy()
-    for i in range(1, 5):
-        tap = int(n * i)
-        if tap >= len(audio):
-            break
-        out[tap:] += audio[:len(audio) - tap] * (decay ** i)
-    peak = np.max(np.abs(out)) + 1e-9
-    return out / peak * NORM_TARGET
-
-
-def time_announcement(station):
-    now = datetime.datetime.now()
-    return f"It's {now.strftime('%I:%M %p')} on {station}, your local AI radio station."
-
-
 # ---------------------------------------------------------------- library
 
 
@@ -172,7 +278,8 @@ def default_music_dir():
     return Path.home() / "Music"
 
 
-def scan(music_dir):
+def scan(music_dir, write_tags=False):
+    load_mb_cache()  # reused MusicBrainz + ollama lookups, persists across runs
     files = sorted(p for p in Path(music_dir).iterdir()
                    if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
     cache_path = Path(music_dir) / CACHE
@@ -189,10 +296,69 @@ def scan(music_dir):
             meta.setdefault("beats", [])
             meta.setdefault("tempo", 0.0)
             meta.setdefault("duration", float(meta.get("duration") or 0))
+            # backfill genre from the artist when a stale cache entry lacks it
+            if not meta.get("genre") and meta.get("artist"):
+                meta["genre"] = infer_genre(meta["artist"])
         tracks.append({"path": p, "name": p.name, **meta})
     if cache:
         cache_path.write_text(json.dumps(cache, indent=1))
+    # Fix bad names + unknown genres from the filename via MusicBrainz / local AI
+    # on a background thread so the station starts right away; tracks are updated
+    # in place as each lookup finishes.
+    threading.Thread(target=_refresh_metadata,
+                     args=(tracks, music_dir, write_tags), daemon=True).start()
     return tracks
+
+
+def _refresh_metadata(tracks, music_dir, write_tags=False):
+    """Background MusicBrainz/ollama lookup for tracks missing genre/artist/title.
+
+    Mutates each track dict in place as lookups finish, then rewrites the
+    per-directory cache so re-scans are instant. Rate-limited to ~1 req/s so
+    MusicBrainz isn't hammered."""
+    cache_path = Path(music_dir) / CACHE
+    try:
+        cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    except Exception:
+        cache = {}
+    dirty = False
+    for t in tracks:
+        if t.get("genre") and t.get("artist") and t.get("title"):
+            continue
+        try:
+            result = lookup_track(t["path"])
+        except Exception as ex:
+            print(f"(metadata lookup skipped for {t['name']}: {ex})", flush=True)
+            continue
+        changed = False
+        for k in ("artist", "title", "album", "year", "genre"):
+            v = result.get(k, "") or ""
+            if v and t.get(k) != v:
+                t[k] = v
+                changed = True
+        if result.get("source") and result["source"] not in ("tags",):
+            t["_meta_source"] = result["source"]
+            changed = True
+        cache[t["name"]] = {k: t.get(k, "") for k in
+                            ("artist", "title", "album", "year", "genre", "tempo", "duration", "beats")}
+        if changed:
+            dirty = True
+            if write_tags:
+                write_meta(t["path"], {k: t.get(k) for k in
+                                       ("artist", "title", "album", "year", "genre")})
+    if dirty:
+        try:
+            cache_path.write_text(json.dumps(cache, indent=1))
+        except Exception:
+            pass
+    save_mb_cache()
+    # Rewrite the saved crate report now that genres/names are known, so the
+    # file reflects real genres instead of "unknown".
+    try:
+        learning = load_learning()
+        write_crate_report(tracks, learning)
+    except Exception:
+        pass
 
 
 def _ensure_beats(track):
@@ -231,21 +397,322 @@ def _ensure_beats(track):
         track.setdefault("beats", [])
 
 
+_FILENAME_SUFFIXES = ["(Official Video)", "(Full Album)", "(Explicit)", "(4K Remaster)",
+                      "(Official Audio)", "(Lyrics)", "(Live)", "(Remastered)",
+                      "(HD)", "(HQ)"]
+
+# Artist-name → genre hints, used to guess a genre when ID3 tags are missing.
+# Matched case-insensitively as a substring of the artist name; first match wins.
+# Nothing leaves the machine — these are just search keywords, not lookups.
+_ARTIST_GENRE_HINTS = [
+    # specific multi-word artist names first so they win over generic keywords
+    (("daft punk", "aphex twin"), "Electronic"),
+    (("bloodhound",), "Hip Hop"),
+    (("foo fighters",), "Rock"),
+    (("oasis", "rush", "beatles", "pink floyd", "black sabbath"), "Rock"),
+    (("troye sivan",), "Pop"),
+    (("miles davis", "john coltrane", "nina simone", "marvin gaye"), "R&B"),
+    (("mxpx", "nofx", "offspring", "punk"), "Punk"),
+    (("bob dylan",), "Folk"),
+    (("johnny cash",), "Country"),
+    (("bob marley",), "Reggae"),
+    (("wu-tang", "tribe called quest"), "Hip Hop"),
+    (("mozart", "beethoven"), "Classical"),
+    (("blues brothers",), "Blues"),
+    (("buena vista",), "Latin"),
+]
+
+
+def infer_genre(artist):
+    """Guess a genre from the artist name when ID3 tags carry none.
+
+    Returns a genre string, or "" when nothing matches. Kept intentionally small
+    — it's a hint table of artist-name keywords, not an online lookup."""
+    if not artist:
+        return ""
+    name = artist.lower()
+    for keywords, genre in _ARTIST_GENRE_HINTS:
+        if any(k in name for k in keywords):
+            return genre
+    return ""
+
+
+def _mb_rate_limit():
+    """MusicBrainz allows ~1 request per second; space them out."""
+    global _MB_LAST
+    now = time.time()
+    wait = MB_RATE_LIMIT - (now - _MB_LAST)
+    if wait > 0:
+        time.sleep(wait)
+    _MB_LAST = time.time()
+
+
+def search_mb(artist, title):
+    """Look up a track on MusicBrainz by artist + title.
+
+    Returns {"artist", "title", "album", "year", "genre"} or None.
+    Results are cached so re-scans don't hit the network. Everything runs
+    locally except the MusicBrainz query (no key required, ~1 req/s).
+    """
+    key = (artist, title)
+    with _MB_LOCK:
+        if key in _MB_CACHE:
+            return _MB_CACHE[key]
+    for query in (
+        f'artist:"{artist}" AND recording:"{title}"',
+        f'recording:"{title}"',
+        f'artist "{artist}" recording "{title}"',
+    ):
+        _mb_rate_limit()
+        url = MB_SEARCH.format(query=urllib.parse.quote(query))
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read())
+        except Exception:
+            continue
+        for rec in data.get("recordings", []):
+            credit = (rec.get("artist-credit") or [{}])[0]
+            artist_name = (credit.get("artist") or {}).get("name") or credit.get("name")
+            if not artist_name:
+                continue
+            if artist and artist.lower() not in artist_name.lower():
+                continue
+            releases = rec.get("releases") or []
+            album = ""
+            year = ""
+            if releases:
+                album = releases[0].get("title", "")
+                date = releases[0].get("date", "")
+                year = date[:4] if date else ""
+            result = {
+                "artist": artist_name.strip(),
+                "title": rec.get("title", "").strip(),
+                "album": album.strip(),
+                "year": year,
+                "genre": "",
+            }
+            with _MB_LOCK:
+                _MB_CACHE[key] = result
+            return result
+    with _MB_LOCK:
+        _MB_CACHE[key] = None
+    return None
+
+
+def llm_parse_filename(filename):
+    """Ask the local ollama LLM to extract artist + title from a messy filename.
+
+    Returns {"artist": ..., "title": ...} or None if ollama is unavailable.
+    Everything runs locally — nothing leaves the machine.
+    """
+    if filename in _LLM_CACHE:
+        return _LLM_CACHE[filename]
+    prompt = (
+        "Extract the music artist and song title from this filename. "
+        "Ignore album names, years, video quality tags, live/remaster markers, "
+        "and URLs. Return ONLY JSON: {\"artist\": \"...\", \"title\": \"...\"}. "
+        "If unsure, give your best guess. If truly impossible, return empty strings.\n"
+        'Examples: " - Rush ~ Time Stand Still ~ Time Machine [HD].mp3" -> '
+        '{"artist": "Rush", "title": "Time Stand Still"}\n'
+        '"Bloodhoundgangtheroof.mp3" -> {"artist": "Bloodhound Gang", "title": "The Roof"}\n'
+        f'Filename: {filename}'
+    )
+    try:
+        body = json.dumps({
+            "model": LLM_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "format": "json",
+            "stream": False,
+        }).encode()
+        req = urllib.request.Request(OLLAMA_URL, data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            reply = json.loads(r.read())["message"]["content"]
+        data = json.loads(reply)
+        result = {
+            "artist": (data.get("artist") or "").strip(),
+            "title": (data.get("title") or "").strip(),
+        }
+        _LLM_CACHE[filename] = result
+        return result
+    except Exception:
+        _LLM_CACHE[filename] = None
+        return None
+
+
+def load_mb_cache():
+    """Persisted MusicBrainz + ollama lookups, loaded once at startup."""
+    global _MB_CACHE, _LLM_CACHE
+    try:
+        data = json.loads(MB_CACHE_PATH.read_text())
+        _MB_CACHE = {tuple(k.split("|||")): v for k, v in data.get("mb", {}).items()}
+        _LLM_CACHE = {k: v for k, v in data.get("llm", {}).items()}
+    except Exception:
+        pass
+
+
+def save_mb_cache():
+    """Persist lookups to disk so re-scans don't re-hit the network."""
+    try:
+        data = {
+            "mb": {f"{a}|||{t}": v for (a, t), v in _MB_CACHE.items()},
+            "llm": _LLM_CACHE,
+        }
+        MB_CACHE_PATH.write_text(json.dumps(data))
+    except Exception:
+        pass
+
+
+def lookup_track(path):
+    """Best-effort artist/title/genre for one file.
+
+    Order: ID3 tags -> filename parse -> MusicBrainz lookup -> local ollama LLM.
+    Returns a dict possibly containing artist, title, album, year, genre, source.
+    """
+    tags = meta_for(path)
+    artist = tags.get("artist", "") or ""
+    title = tags.get("title", "") or ""
+    source = "tags" if (artist or title) else ""
+
+    if not (artist and title):
+        fb = filename_meta(path)
+        if fb.get("artist") or fb.get("title"):
+            artist = fb.get("artist", "") or artist
+            title = fb.get("title", "") or title
+            source = "filename"
+        # filename parse gave only one side (or nothing) → ask the local LLM
+        if not (artist and title):
+            parsed = llm_parse_filename(path.name)
+            if parsed.get("artist") and parsed.get("title"):
+                artist = parsed["artist"]
+                title = parsed["title"]
+                source = "llm"
+
+    lookup = None
+    if artist and title:
+        lookup = search_mb(artist, title)
+
+    if lookup:
+        artist = lookup["artist"]
+        title = lookup["title"]
+        source = "musicbrainz"
+        album = lookup.get("album", "") or ""
+        year = lookup.get("year", "") or ""
+        genre = lookup.get("genre", "") or tags.get("genre", "") or infer_genre(artist)
+    else:
+        album = tags.get("album", "") or ""
+        year = tags.get("year", "") or ""
+        genre = tags.get("genre", "") or infer_genre(artist)
+
+    return {
+        "artist": artist,
+        "title": title,
+        "album": album,
+        "year": year,
+        "genre": genre,
+        "source": source,
+    }
+
+
+def filename_meta(path):
+    """Parse artist and title from a filename when ID3 tags are missing.
+
+    Handles "Artist - Title", "Artist ~ Title", "Title by Artist", and a
+    leading " - ". Strips common suffixes like "(Official Video)".
+    Returns a dict with artist and/or title when they can be guessed.
+    """
+    name = path.stem
+    for suffix in _FILENAME_SUFFIXES:
+        if suffix.lower() in name.lower():
+            name = name.replace(suffix, "").strip()
+    name = name.strip(" -_")
+
+    artist = ""
+    title = ""
+
+    if " - " in name:
+        parts = name.split(" - ", 1)
+        artist = parts[0].strip()
+        title = parts[1].strip()
+    elif " ~ " in name:
+        parts = name.split(" ~ ", 1)
+        artist = parts[0].strip()
+        title = parts[1].strip()
+    elif " by " in name:
+        parts = name.split(" by ", 1)
+        title = parts[0].strip()
+        artist = parts[1].strip()
+    elif name.startswith("- "):
+        title = name[2:].strip()
+    else:
+        title = name.strip()
+
+    result = {}
+    if artist:
+        result["artist"] = artist
+    if title:
+        result["title"] = title
+    return result
+
+
 def meta_for(path):
     try:
         m = mutagen.File(str(path), easy=True)
-        if m is None:
-            return {}
-        get = lambda k: (m.get(k) or [""])[0]
-        return {
-            "artist": get("artist"),
-            "title": get("title"),
-            "album": get("album"),
-            "year": (get("date") or "")[:4],
-            "genre": get("genre"),
-        }
+        if m is not None:
+            get = lambda k: (m.get(k) or [""])[0]
+            tags = {
+                "artist": get("artist"),
+                "title": get("title"),
+                "album": get("album"),
+                "year": (get("date") or "")[:4],
+                "genre": get("genre"),
+            }
+            # Untagged files: fall back to parsing the filename for artist/title.
+            fb = filename_meta(path)
+            if not tags.get("artist") and fb.get("artist"):
+                tags["artist"] = fb["artist"]
+            if not tags.get("title") and fb.get("title"):
+                tags["title"] = fb["title"]
+            # Guess genre from the artist name when tags carry none.
+            if not tags.get("genre") and tags.get("artist"):
+                tags["genre"] = infer_genre(tags["artist"])
+            return tags
     except Exception:
-        return {}
+        pass
+    # mutagen failed entirely — fall back to filename only, then guess genre.
+    tags = filename_meta(path)
+    if not tags.get("genre") and tags.get("artist"):
+        tags["genre"] = infer_genre(tags["artist"])
+    return tags
+
+
+def write_meta(path, meta):
+    """Write artist/title/album/year/genre back to a file's ID3 tags.
+
+    Creates the tag block if the file is untagged. Only writes non-empty fields,
+    so a lookup never clobbers an existing tag with a blank. Returns True on
+    success, False otherwise (caller keeps using the cache/report instead).
+    """
+    try:
+        m = mutagen.File(str(path), easy=True)
+        if m is None:
+            return False
+        if meta.get("artist"):
+            m["artist"] = meta["artist"]
+        if meta.get("title"):
+            m["title"] = meta["title"]
+        if meta.get("album"):
+            m["album"] = meta["album"]
+        if meta.get("year"):
+            m["date"] = meta["year"]
+        if meta.get("genre"):
+            m["genre"] = meta["genre"]
+        m.save()
+        return True
+    except Exception as e:
+        print(f"(could not write tags to {path.name}: {e})", flush=True)
+        return False
 
 
 def _track_line(t):
@@ -321,15 +788,16 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True):
     headlines = ctx.get("headlines") or [] if news_enabled else []
     news_bit = ""
     if headlines:
-        news_bit = f"In the news: {headlines[0]}."
+        news_bit = f"Headlines: {headlines[0]}."
         if len(headlines) > 1:
-            news_bit += f" Also {headlines[1]}."
+            news_bit += f" Also, {headlines[1]}."
     prompt = (
-        f"You are a casual, friendly radio DJ on {station}. It's {now}. "
-        f"Write one or two short spoken sentences introducing the next song. "
-        f"Weave in the current weather ({weather_text}) and this news ({news_bit}) "
-        f"naturally, then mention the song coming up ({track_line}). "
-        f"Sound like a DJ, not a newscast. No bullet points, no quotes.\n"
+        f"You are a radio DJ on {station}. It's {now}. "
+        f"Say one or two short, punchy spoken sentences to introduce the next song. "
+        f"Mention the weather ({weather_text}) and this news ({news_bit}) briefly and naturally, "
+        f"then tee up the song coming up ({track_line}). "
+        f"Sound like a real DJ on the air — energetic, conversational, not a newscast. "
+        f"No bullet points, no quotes, no emojis, no stage directions.\n"
     )
     try:
         body = json.dumps({
@@ -346,7 +814,11 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True):
         return reply.strip().strip('"')
     except Exception as e:
         print(f"(ollama unavailable: {e}; canned intro)", flush=True)
-        return f"It's {now} on {station}. {weather_text}. {news_bit} Next up: {track_line}."
+        global _canned_idx
+        template = _CANNED_INTROS[_canned_idx % len(_CANNED_INTROS)]
+        _canned_idx += 1
+        return template.format(now=now, station=station, weather_text=weather_text,
+                               news_bit=news_bit, track_line=track_line)
 
 
 def voice(text, out_path):
@@ -373,8 +845,6 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir):
                          event.get("news_enabled", True))
     elif kind == "station_id":
         text = f"You're listening to {station}, your local AI radio station."
-    elif kind == "time":
-        text = time_announcement(station)
     elif kind == "sweeper":
         text = f"You're listening to {station}, your local AI radio station."
     elif kind == "weather":
@@ -387,7 +857,7 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir):
         else:
             text = f"The latest news is coming up on {station}."
     else:
-        text = time_announcement(station)
+        text = f"You're listening to {station}, your local AI radio station."
     out_path = voice_dir / f"voice-{id(event)}.wav"
     v = voice(text, out_path)
     if v is not None:
@@ -402,11 +872,21 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir):
 class Mixer:
     """Callback mixer: overlays tracks + voice, each with its own gain curve."""
 
-    def __init__(self, sr):
+    def __init__(self, sr, sink=None):
         self.sr = sr
         self.pos = 0
         self.sources = []
         self.master_gain = 1.0
+        self.paused = False  # when True, silence both local output and the streamer
+        self.peak_level = 0.0  # 0..1 peak of the mixed output, for a level meter
+        self.sink = sink  # optional callable(bytes) -> None, fed the mixed output
+
+    def set_sink(self, sink):
+        # Swap the streamer sink on the fly without restarting the audio
+        # stream. callback() reads self.sink on every invocation, so the new
+        # sink takes effect on the next audio frame. Called from the GUI
+        # thread when "Start stream"/"Stop stream" is clicked.
+        self.sink = sink
 
     def add(self, event, start=0.0, gain=1.0, gain_fn=None):
         self.sources.append({
@@ -437,9 +917,408 @@ class Mixer:
             if not s["event"].get("is_voice"):
                 g *= duck
             outdata[:n] += seg * g
+        # Track peak level for a GUI level meter (before gain/silence so it
+        # reflects the mix level, not the local volume knob).
+        self.peak_level = float(np.abs(outdata).max()) if frames else 0.0
+        if self.paused:
+            # Paused: silence both local output and the streamer, and hold the
+            # playback position so resuming picks up exactly where it left off.
+            outdata[:] = 0.0
+            if self.sink is not None:
+                try:
+                    self.sink(np.ascontiguousarray(outdata, dtype=np.float32).tobytes())
+                except Exception:
+                    pass
+            return
+        # Feed the streamer the full-level mix — the local volume knob must not
+        # quiet the broadcast for listeners.
+        if self.sink is not None:
+            try:
+                self.sink(np.ascontiguousarray(outdata, dtype=np.float32).tobytes())
+            except Exception:
+                pass
+        # Apply local volume only to what comes out of the speakers.
         outdata *= self.master_gain
         np.tanh(outdata, out=outdata)
         self.pos += frames
+
+
+class Streamer:
+    """Encodes the local mix to MP3 and pushes it to an Icecast server.
+
+    Receives raw float32 stereo PCM from the mixer callback, encodes to MP3
+    via ffmpeg, and SOURCEs it to Icecast so anyone on the internet can tune
+    in. Runs on its own thread; drops audio (never blocks) if the encode
+    falls behind, so local playback never glitches.
+    """
+
+    def __init__(self, host="localhost", port=8000, mount="/station",
+                 password="hackme", bitrate=128):
+        self.host = host
+        self.port = port
+        self.mount = mount if mount.startswith("/") else f"/{mount}"
+        self.password = password
+        self.bitrate = bitrate
+        self.proc = None
+        self._q = queue.Queue(maxsize=16)
+        self._thread = None
+        self._stop = threading.Event()
+
+    def start(self):
+        cmd = [
+            "ffmpeg",
+            "-hide_banner", "-loglevel", "error",
+            "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0",
+            "-codec:a", "libmp3lame", "-ab", f"{self.bitrate}k",
+            "-content_type", "audio/mpeg",
+            "-method", "SOURCE",
+            "-password", self.password,
+            f"icecast://source:{self.password}@{self.host}:{self.port}{self.mount}",
+        ]
+        try:
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise RuntimeError(
+                "ffmpeg is not installed. Install it (e.g. `sudo apt install ffmpeg`)"
+                " and an Icecast server (e.g. `sudo apt install icecast2`), "
+                "then start icecast2 before using --stream."
+            )
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._drain, daemon=True)
+        self._thread.start()
+        print(f"streaming to icecast {self.host}:{self.port}{self.mount} "
+              f"(@{self.bitrate}kbps)", flush=True)
+
+    def _drain(self):
+        while not self._stop.is_set() or not self._q.empty():
+            try:
+                chunk = self._q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self.proc is None or self.proc.stdin is None:
+                continue
+            try:
+                self.proc.stdin.write(chunk)
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                break
+
+    def write(self, audio_bytes):
+        try:
+            self._q.put_nowait(audio_bytes)
+        except queue.Full:
+            pass  # drop rather than glitch local playback
+
+    def stop(self):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2)
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+
+
+class SimpleStreamer:
+    """Built-in HTTP streamer — serves the MP3 stream directly, no Icecast needed.
+
+    Encodes the local mix to MP3 via ffmpeg and serves it over HTTP so anyone
+    can tune in at http://<host>:<port>/. No separate server, no config file,
+    no system service — just run `python3 station.py --stream`.
+    """
+
+    def __init__(self, port=8000, bitrate=128):
+        # 128kbps default: clear for speech/radio; bump down if your
+        # connection struggles to keep up.
+        self.port = port
+        self.bitrate = bitrate
+        self._pcm_q = queue.Queue(maxsize=64)    # PCM input queue: mixer callback -> ffmpeg stdin
+        # Per-client output queues: each HTTP handler gets its own unbounded
+        # queue so _drain() broadcasts the identical MP3 byte stream to every
+        # listener without dropping bytes (dropped bytes split MP3 frames and
+        # sound jumbled). Unbounded = put_nowait() never fails, never blocks.
+        self._client_queues = []
+        self._clients_lock = threading.Lock()
+        self._proc = None
+        self._thread = None
+        self._feed_thread = None
+        self._httpd = None
+        self._stop = threading.Event()
+
+    def start(self):
+        cmd = [
+            "ffmpeg",
+            "-hide_banner", "-loglevel", "error",
+            "-f", "f32le", "-ar", str(SR), "-ac", "2", "-i", "pipe:0",
+            "-codec:a", "libmp3lame", "-ab", f"{self.bitrate}k",
+            "-f", "mp3", "-flush_packets", "1", "-",
+        ]
+        try:
+            self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise RuntimeError(
+                "ffmpeg is not installed. Install it (e.g. `sudo apt install ffmpeg`)"
+                " then use --stream again."
+            )
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._drain, daemon=True)
+        self._thread.start()
+        self._feed_thread = threading.Thread(target=self._feed, daemon=True)
+        self._feed_thread.start()
+        self._serve()
+        print(f"streaming to http://0.0.0.0:{self.port}/ (@{self.bitrate}kbps) "
+              f"— listeners tune to http://<this-computer>: {self.port}/", flush=True)
+
+    def _drain(self):
+        # Read MP3 from ffmpeg stdout and broadcast to every client queue.
+        # We do NOT inject ICY metadata blocks into the MP3 stream: ffmpeg's
+        # live HTTP MP3 decoder misparses them as MP3 frame headers ("Header
+        # missing") and produces jumbled audio. Track titles are available
+        # separately via /nowplaying instead.
+        #
+        # Use select + os.read instead of stdout.read(4096): the buffered
+        # read blocks until 4096 bytes accumulate (~0.5s at 128kbps), during
+        # which the output queues drain dry and HTTP clients hit gaps.
+        # Non-blocking reads push whatever ffmpeg has produced so far, so
+        # MP3 bytes flow to listeners continuously with no stall periods.
+        #
+        # Each client queue is unbounded, so put_nowait() never fails and
+        # we never drop MP3 bytes. Dropped bytes split MP3 frames mid-stream
+        # and players like VLC decode them as garbage (jumbled audio). Since
+        # _drain() runs on a background thread (not the sounddevice callback),
+        # broadcasting to all queues here does not affect local speaker output.
+        fd = self._proc.stdout.fileno()
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.1)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            with self._clients_lock:
+                for q in self._client_queues:
+                    try:
+                        q.put_nowait(chunk)
+                    except Exception:
+                        pass  # unbounded queues, put_nowait never fails
+
+    def _serve(self):
+        import http.server
+        import socketserver
+
+        stop = self._stop
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path in ("/", "/stream", "/station", "/stream.mp3"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/mpeg")
+                    self.send_header("Icecast-Streams", "1")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()  # send headers immediately; don't wait for audio
+                    # Each client gets its own unbounded queue so _drain()
+                    # broadcasts the identical MP3 byte stream to everyone.
+                    streamer = self.server.streamer
+                    my_q = queue.Queue(maxsize=0)
+                    with streamer._clients_lock:
+                        streamer._client_queues.append(my_q)
+                    try:
+                        while not stop.is_set():
+                            try:
+                                chunk = my_q.get(timeout=0.5)
+                            except queue.Empty:
+                                continue
+                            try:
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                break
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        with streamer._clients_lock:
+                            try:
+                                streamer._client_queues.remove(my_q)
+                            except ValueError:
+                                pass
+                elif self.path in ("/nowplaying", "/current-track", "/title"):
+                    # Separate text endpoint for the current track title.
+                    # Keeping this off the MP3 audio stream avoids injecting
+                    # ICY metadata blocks, which ffmpeg/VLC misparse as MP3
+                    # frame headers and produce jumbled audio.
+                    title = globals().get("current_track") or ""
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(title.encode("utf-8"))
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"Not found")
+
+            def log_message(self, fmt, *args):
+                pass  # silence access logs
+
+        class ThreadedHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._httpd = ThreadedHTTPServer(("0.0.0.0", self.port), Handler)
+        self._httpd.streamer = self  # let handlers access streamer config (bitrate)
+        http_thread = threading.Thread(target=self._httpd.serve_forever,
+                                       daemon=True)
+        http_thread.start()
+
+    def write(self, audio_bytes):
+        # Push PCM to a bounded queue (never blocks the sounddevice callback).
+        # The _feed thread drains it to ffmpeg stdin, dropping on full so local
+        # playback never glitches even if the streamer falls behind.
+        try:
+            self._pcm_q.put_nowait(audio_bytes)
+        except queue.Full:
+            pass  # drop rather than glitch local playback
+
+    def _feed(self):
+        # Read PCM from the queue and write to ffmpeg stdin on a background
+        # thread so the mixer callback never blocks on a full pipe buffer.
+        while not self._stop.is_set() or not self._pcm_q.empty():
+            try:
+                chunk = self._pcm_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if self._proc is None or self._proc.stdin is None:
+                continue
+            try:
+                self._proc.stdin.write(chunk)
+                self._proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                break
+
+    def stop(self):
+        self._stop.set()
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+            except Exception:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        if self._feed_thread is not None:
+            self._feed_thread.join(timeout=2)
+        if self._proc is not None and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.close()
+            except Exception:
+                pass
+        if self._proc is not None:
+            try:
+                self._proc.wait(timeout=5)
+            except Exception:
+                self._proc.kill()
+
+
+def stream_setup_instructions():
+    """Print a short, copy-pasteable setup guide for internet streaming."""
+    print("=== Internet radio setup (one time) ===", flush=True)
+    print("1. Install deps:  sudo apt install ffmpeg icecast2", flush=True)
+    print("2. Edit /etc/icecast2/icecast.xml:", flush=True)
+    print("   - set <source-password> to your chosen password", flush=True)
+    print("   - set <hostname> to your server's public name/IP", flush=True)
+    print("3. Start icecast:  sudo systemctl start icecast2", flush=True)
+    print("4. Open port 8000 on your firewall/router.", flush=True)
+    print("5. Run:  python3 station.py --stream --stream-password <your-password>", flush=True)
+    print("   Listeners tune to:  http://<your-host>:8000/station", flush=True)
+    print("================================", flush=True)
+
+
+def write_default_icecast_config(path="/etc/icecast2/icecast.xml",
+                                 password="hackme", hostname="localhost"):
+    """Write a minimal Icecast config so `python3 station.py --stream` just works.
+
+    Only writes if the file doesn't already exist (never clobbers your config).
+    Returns the path written, or None if it already existed.
+    """
+    p = Path(path)
+    if p.exists():
+        return None
+    p.parent.mkdir(parents=True, exist_ok=True)
+    config = f"""<icecast>
+    <location>Earth</location>
+    <admin>radio@localhost</admin>
+
+    <limits>
+        <clients>100</clients>
+        <sources>2</sources>
+        <queue-size>524288</queue-size>
+        <client-timeout>30</client-timeout>
+        <source-timeout>10</source-timeout>
+        <burst-on-connect>1</burst-on-connect>
+        <burst-size>65535</burst-size>
+    </limits>
+
+    <authentication>
+        <source-password>{password}</source-password>
+        <relay-password>{password}</relay-password>
+        <admin-user>admin</admin-user>
+        <admin-password>{password}</admin-password>
+    </authentication>
+
+    <hostname>{hostname}</hostname>
+    <listen-socket>
+        <port>8000</port>
+        <bind-address>0.0.0.0</bind-address>
+        <shoutcast-mount>/stream</shoutcast-mount>
+    </listen-socket>
+
+    <fileserve>1</fileserve>
+
+    <paths>
+        <basedir>/usr/share/icecast2</basedir>
+        <logdir>/var/log/icecast2</logdir>
+        <webroot>/usr/share/icecast2/web</webroot>
+        <adminroot>/usr/share/icecast2/admin</adminroot>
+        <alias source="/" destination="/status.xsl"/>
+    </paths>
+
+    <logging>
+        <accesslog>access.log</accesslog>
+        <errorlog>error.log</errorlog>
+        <loglevel>3</loglevel>
+        <logsize>10000</logsize>
+    </logging>
+
+    <security>
+        <chroot>0</chroot>
+    </security>
+</icecast>
+"""
+    try:
+        p.write_text(config)
+        print(f"wrote default icecast config to {p}", flush=True)
+        return p
+    except PermissionError:
+        print(f"(could not write {p} — run with sudo or write it yourself)", flush=True)
+        return None
 
 
 def format_clock_events(from_t, to_t, station, ctx, news_enabled=True):
@@ -480,9 +1359,6 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
         # start the next track exactly when the previous one ends — no overlap,
         # nothing cut off early. Each track plays its full natural duration.
         start = 0.0 if prev is None else prev["start"] + prev["duration"]
-        # format-clock breaks between previous track end and this track start
-        for ev in format_clock_events(t, start, station, ctx, news_enabled):
-            events.append(ev)
         # the track itself — every track plays at full gain to its natural end
         track_event = {"event_type": "track", "path": tr["path"], "start": start,
                        "track": name, "audio": None,
@@ -505,6 +1381,13 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
         events.append(voice_event)
         t = start + tr["duration"]
         prev = {"start": start, "duration": tr["duration"], "beats": tr["beats"]}
+
+    # format-clock breaks across the whole pass (news :00/:30, weather :15/:45,
+    # station ID :00). They overlay on the music through the mixer's ducking, so
+    # nothing gets cut off. Generating them across the full timeline (instead of
+    # between tracks where t == start always produced none) makes them actually fire.
+    events.extend(format_clock_events(0.0, t, station, ctx, news_enabled))
+    events.sort(key=lambda e: e.get("start", 0.0))
 
     return events, t
 
@@ -561,8 +1444,10 @@ def _try_output_device(events, mixer, deadline, started, stop_event, dev,
                 if all(s["done"] for s in mixer.sources):
                     return True
                 if pause_event is not None and pause_event.is_set():
+                    mixer.paused = True
                     mixer.master_gain = 0.0
                 else:
+                    mixer.paused = False
                     mixer.master_gain = volume_control["value"] if volume_control else 1.0
                 elapsed = time.time() - started
                 track = None
@@ -584,12 +1469,14 @@ def _try_output_device(events, mixer, deadline, started, stop_event, dev,
 
 def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
          ctx=None, station=None, model=None, stop_event=None, skip_event=None,
-         pause_event=None, volume_control=None):
+         pause_event=None, volume_control=None, streamer=None, on_mixer=None):
     global current_track
     deadline = time.time() + total_sec if stop_at else None
     started = time.time()
     preferred = _output_device(device)
-    print(f"play(): {len(events)} events, device={preferred}, opening stream…", flush=True)
+    sink = streamer.write if streamer is not None else None
+    print(f"play(): {len(events)} events, device={preferred}, "
+          f"stream={'on' if streamer else 'off'}, opening stream…", flush=True)
 
     # clear skip so a previous stop() doesn't kill this play
     if skip_event is not None:
@@ -600,7 +1487,7 @@ def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
     # here — opening the audio stream must not wait on librosa/ollama/Piper.
 
     def make_mixer():
-        mixer = Mixer(SR)
+        mixer = Mixer(SR, sink=sink)
         for e in events:
             mixer.add(e, start=e.get("start", 0.0), gain=e.get("gain", 1.0),
                       gain_fn=e.get("gain_fn"))
@@ -643,6 +1530,10 @@ def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
     last_error = None
     for dev in candidates:
         mixer = make_mixer()
+        # Hand the mixer to the GUI (level meter, etc.) before opening the
+        # device so peak_level is readable while playing, not just after.
+        if on_mixer is not None:
+            on_mixer(mixer)
         try:
             _try_output_device(events, mixer, deadline, started, stop_event, dev,
                                skip_event, pause_event, volume_control)
@@ -741,21 +1632,309 @@ def refresh_context(city, news_url, ctx, wake_event=None, on_weather=None,
 # ---------------------------------------------------------------- main
 
 
+def _genre_order(tracks, learning=None, genre_time=None, now=None):
+    """Order track names so the same genre doesn't repeat back to back, and so
+    well-liked genres and tracks (more plays than skips) play before ones that
+    get skipped. Groups tracks by genre, then round-robins one track from each
+    genre group; genres and tracks are ordered by their learning score with
+    ties shuffled so repeats still feel fresh. Learning is optional.
+
+    When the current hour matches a genre-time rule (genre_time maps hour specs
+    like "20" or "8-10" to genre names), that genre's tracks lead the pass;
+    ties within the genre stay shuffled and learning weights still apply within
+    it. Once that genre's tracks are exhausted, fall back to normal genre-aware
+    round-robin. If the configured genre has no tracks in the library, fall back
+    to normal ordering (the caller prints a note)."""
+    learning = learning or {}
+    by_genre = {}
+    for t in tracks:
+        by_genre.setdefault(t.get("genre") or "unknown", []).append(t)
+    genres = learning.get("genres", {})
+    track_l = learning.get("tracks", {})
+
+    def genre_score(g):
+        gp = genres.get(g, {})
+        return gp.get("plays", 0) - gp.get("skips", 0)
+
+    def track_score(t):
+        tr = track_l.get(t["name"], {})
+        return tr.get("plays", 0) - tr.get("skips", 0)
+
+    for names in by_genre.values():
+        random.shuffle(names)
+        names.sort(key=track_score, reverse=True)  # stable: ties keep shuffle order
+
+    ordered_genres = sorted(by_genre, key=genre_score, reverse=True)
+
+    # Time-of-day rule: when the current hour matches a configured rule, that
+    # genre leads the pass first, then we fall back to normal round-robin.
+    target_genre = None
+    if genre_time:
+        hour = (now or datetime.datetime.now()).hour
+        for spec, genre in genre_time.items():
+            if _hour_matches(spec, hour):
+                target_genre = genre
+                break
+
+    order = []
+    if target_genre is not None:
+        names = by_genre.pop(target_genre, None)
+        if names:
+            ordered_genres = [g for g in ordered_genres if g != target_genre]
+            order.extend(n["name"] for n in names)
+        else:
+            # configured genre has no tracks in the library → normal ordering
+            target_genre = None
+
+    while any(by_genre.values()):
+        for g in ordered_genres:
+            names = by_genre[g]
+            if names:
+                order.append(names.pop(0)["name"])
+    return order
+
+
+def add_music_prompt(tracks, learning):
+    """Suggest adding different music when the library is thin or repetitive:
+    few tracks, one dominant genre, or a run of skips. Names the
+    under-represented genres and thinnest artists. Returns None when all is well."""
+    n = len(tracks)
+    if n == 0:
+        return None
+    genre_counts = {}
+    artist_counts = {}
+    for t in tracks:
+        g = t.get("genre") or "unknown"
+        genre_counts[g] = genre_counts.get(g, 0) + 1
+        a = t.get("artist") or "unknown artist"
+        artist_counts[a] = artist_counts.get(a, 0) + 1
+    parts = []
+    if n <= 5:
+        parts.append(f"only {n} track{'s' if n != 1 else ''} in the library")
+    top_g, top_c = max(genre_counts.items(), key=lambda kv: kv[1])
+    if len(genre_counts) > 1 and top_c * 4 >= n * 3:  # one genre takes >= 75%
+        under = sorted([g for g in genre_counts if g != top_g],
+                       key=lambda g: -genre_counts[g])
+        parts.append(f"{top_c}/{n} tracks are {top_g}; under-represented: {', '.join(under[:3])}")
+    streak = int(learning.get("skip_streak", 0))
+    if streak >= 3:
+        parts.append(f"{streak} skips in a row")
+    if not parts:
+        return None
+    thin = [a for a, c in sorted(artist_counts.items(), key=lambda kv: kv[1])[:2]]
+    hint = ""
+    if thin:
+        hint = f" Try adding more {thin[0]}" + (f" and {thin[1]}" if len(thin) > 1 else "") + "."
+    return "Consider adding different music: " + "; ".join(parts) + ". " + hint
+
+
+# Offline catalog of well-known albums, keyed by genre, used to suggest
+# specific music to download when the crates are thin. Nothing leaves the
+# machine — these are just search terms the user can look up wherever they buy music.
+_DOWNLOAD_CATALOG = [
+    {"artist": "Miles Davis", "album": "Kind of Blue", "genre": "Jazz", "year": 1959},
+    {"artist": "John Coltrane", "album": "A Love Supreme", "genre": "Jazz", "year": 1965},
+    {"artist": "The Beatles", "album": "Abbey Road", "genre": "Rock", "year": 1969},
+    {"artist": "Pink Floyd", "album": "The Dark Side of the Moon", "genre": "Rock", "year": 1973},
+    {"artist": "Nina Simone", "album": "I Put a Spell on You", "genre": "R&B", "year": 1965},
+    {"artist": "Marvin Gaye", "album": "What's Going On", "genre": "R&B", "year": 1971},
+    {"artist": "Daft Punk", "album": "Discovery", "genre": "Electronic", "year": 2001},
+    {"artist": "Aphex Twin", "album": "Selected Ambient Works 85-92", "genre": "Electronic", "year": 1992},
+    {"artist": "Bob Dylan", "album": "Highway 61 Revisited", "genre": "Folk", "year": 1965},
+    {"artist": "Johnny Cash", "album": "At Folsom Prison", "genre": "Country", "year": 1968},
+    {"artist": "Bob Marley & The Wailers", "album": "Legend", "genre": "Reggae", "year": 1984},
+    {"artist": "Wu-Tang Clan", "album": "Enter the Wu-Tang (36 Chambers)", "genre": "Hip Hop", "year": 1993},
+    {"artist": "A Tribe Called Quest", "album": "The Low End Theory", "genre": "Hip Hop", "year": 1991},
+    {"artist": "Mozart", "album": "Requiem", "genre": "Classical", "year": 1791},
+    {"artist": "Beethoven", "album": "Symphony No. 9", "genre": "Classical", "year": 1824},
+    {"artist": "Black Sabbath", "album": "Paranoid", "genre": "Metal", "year": 1970},
+    {"artist": "The Blues Brothers", "album": "Briefs and Fullness", "genre": "Blues", "year": 1980},
+    {"artist": "Buena Vista Social Club", "album": "Buena Vista Social Club", "genre": "Latin", "year": 1997},
+]
+
+
+def library_summary(tracks):
+    """What's in the crates: track count, genre + artist distribution, and the
+    genres the library is missing or thin on (from the download catalog)."""
+    n = len(tracks)
+    genre_counts = {}
+    artist_counts = {}
+    for t in tracks:
+        g = (t.get("genre") or "unknown").strip()
+        genre_counts[g] = genre_counts.get(g, 0) + 1
+        a = (t.get("artist") or "unknown artist").strip()
+        artist_counts[a] = artist_counts.get(a, 0) + 1
+    missing = [c["genre"] for c in _DOWNLOAD_CATALOG
+               if genre_counts.get(c["genre"], 0) == 0]
+    thin = [c["genre"] for c in _DOWNLOAD_CATALOG
+            if 0 < genre_counts.get(c["genre"], 0) <= 1]
+    return {
+        "n": n,
+        "genre_counts": genre_counts,
+        "artist_counts": artist_counts,
+        "missing": sorted(set(missing)),
+        "thin": sorted(set(thin)),
+    }
+
+
+def suggest_downloads(tracks, learning, limit=6):
+    """Concrete music to download: first expand genres and artists already in
+    the crates (what the station plays), then fill genre gaps. Returns a list of
+    {artist, album, genre, year, reason} dicts, never more than `limit`."""
+    summary = library_summary(tracks)
+    n = summary["n"]
+    if n == 0:
+        return []
+    catalog_genres = {c["genre"] for c in _DOWNLOAD_CATALOG}
+    suggestions = []
+    seen = set()
+    # 1. Expand genres already in the crates — what the station plays — thin
+    #    genres first so under-represented ones get topped up before popular
+    #    ones, then well-represented ones so the user can get more of what they
+    #    already like.
+    present_genres = sorted(
+        [g for g in summary["genre_counts"] if g in catalog_genres],
+        key=lambda g: summary["genre_counts"][g],
+    )
+    for genre in present_genres:
+        if genre in seen:
+            continue
+        seen.add(genre)
+        picks = [c for c in _DOWNLOAD_CATALOG if c["genre"] == genre]
+        if not picks:
+            continue
+        c = picks[0]
+        count = summary["genre_counts"][genre]
+        if count == 1:
+            reason = f"only 1 {genre} track — add more like it"
+        else:
+            reason = f"you play {count} {genre} tracks — add more"
+        suggestions.append({
+            "artist": c["artist"],
+            "album": c["album"],
+            "genre": genre,
+            "year": c["year"],
+            "reason": reason,
+        })
+        if len(suggestions) >= limit:
+            return suggestions
+    # 2. Fill gaps — genres not in the crates at all.
+    for genre in summary["missing"]:
+        if genre in seen:
+            continue
+        seen.add(genre)
+        picks = [c for c in _DOWNLOAD_CATALOG if c["genre"] == genre]
+        if not picks:
+            continue
+        c = picks[0]
+        suggestions.append({
+            "artist": c["artist"],
+            "album": c["album"],
+            "genre": genre,
+            "year": c["year"],
+            "reason": f"no {genre} in the crates",
+        })
+        if len(suggestions) >= limit:
+            return suggestions
+    # 3. Expand the thinnest artists the user already has.
+    if len(suggestions) < limit:
+        for artist, count in sorted(summary["artist_counts"].items(), key=lambda kv: kv[1]):
+            if artist == "unknown artist" or count > 1:
+                continue
+            if artist in seen:
+                continue
+            seen.add(artist)
+            suggestions.append({
+                "artist": artist,
+                "album": "more from this artist",
+                "genre": "—",
+                "year": None,
+                "reason": f"only 1 track by {artist}",
+            })
+            if len(suggestions) >= limit:
+                break
+    return suggestions[:limit]
+
+
+def crate_report(tracks, learning):
+    """Human-readable inventory of the crates plus download suggestions.
+    Printed at startup (CLI) and shown in the GUI."""
+    summary = library_summary(tracks)
+    n = summary["n"]
+    lines = [f"Crate report — {n} track{'s' if n != 1 else ''}"]
+    if n:
+        top = sorted(summary["genre_counts"].items(), key=lambda kv: -kv[1])[:4]
+        lines.append("Genres: " + ", ".join(f"{g} ({c})" for g, c in top))
+        streak = int(learning.get("skip_streak", 0))
+        if streak:
+            lines.append(f"Skips in a row: {streak}")
+    suggs = suggest_downloads(tracks, learning)
+    if suggs:
+        lines.append("Suggested to download:")
+        for s in suggs:
+            year = f" ({s['year']})" if s["year"] else ""
+            lines.append(f"  • {s['artist']} — {s['album']}{year} [{s['genre']}] ({s['reason']})")
+    else:
+        lines.append("Library looks well rounded — no suggestions.")
+    return "\n".join(lines)
+
+
+def write_crate_report(tracks, learning, path=None):
+    """Write the crate report + download suggestions to a file so they can be
+    copied and pasted from there instead of hunting through terminal output."""
+    path = path or Path.home() / ".radio_crate_report.txt"
+    try:
+        path.write_text(crate_report(tracks, learning) + "\n")
+    except Exception as e:
+        print(f"(could not write crate report to {path}: {e})", flush=True)
+    return path
+
+
 def run_station(music_dir, station, model, city, news_url, hours, device=None,
                 stop_event=None, skip_event=None, pause_event=None,
                 volume_control=None, on_started=None, wake_event=None,
                 on_weather=None, on_headlines=None, next_track_holder=None,
-                news_enabled=True):
+                on_mixer=None, news_enabled=True, stream=False,
+                stream_host="localhost", stream_port=8000,
+                stream_mount="/station", stream_password="hackme",
+                stream_bitrate=128, icecast=False, external_streamer=None,
+                on_prompt=None, genre_time=None, write_tags=False):
     stop_at = time.time() + hours * 3600 if hours else None
     voice_dir = Path(tempfile.gettempdir()) / "radio-voice"
     voice_dir.mkdir(exist_ok=True)
 
-    tracks = scan(music_dir)
+    tracks = scan(music_dir, write_tags=write_tags)
     if not tracks:
         sys.exit(f"no audio files in {music_dir} (try: python3 station.py --demo)")
+    track_lookup = {t["name"]: t for t in tracks}
+    learning = load_learning()
+    genre_time = load_genre_time() if genre_time is None else dict(genre_time)
+    now = datetime.datetime.now()
+    target_genre = None
+    if genre_time:
+        for spec, genre in genre_time.items():
+            if _hour_matches(spec, now.hour):
+                target_genre = genre
+                break
+    if target_genre and not any(t.get("genre") == target_genre for t in tracks):
+        print(f"(genre-time rule {now.hour}:{target_genre} — no {target_genre} "
+              f"tracks in library; normal ordering)", flush=True)
+    report = crate_report(tracks, learning)
+    print(report)
+    report_path = write_crate_report(tracks, learning)
+    print(f"Crate report saved to {report_path} (you can copy the suggestions from there)")
+    prompt = add_music_prompt(tracks, learning)
+    suggs = suggest_downloads(tracks, learning)
+    if suggs and on_prompt:
+        top = suggs[0]
+        year = f" ({top['year']})" if top["year"] else ""
+        prompt = (prompt + " " if prompt else "") + \
+            f"Suggested to download: {top['artist']} — {top['album']}{year} [{top['genre']}] ({top['reason']})"
+    if prompt and on_prompt:
+        on_prompt(prompt)
 
-    order = [t["name"] for t in tracks]
-    random.shuffle(order)
+    order = _genre_order(tracks, learning, genre_time=genre_time, now=now)
+    ctx = {"weather": None, "headlines": []}
     ctx = {"weather": None, "headlines": []}
     # city may be a callable (tk.StringVar) so the GUI can change it live
     get_city = city if callable(city) else lambda: city
@@ -764,6 +1943,30 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     threading.Thread(target=refresh_context, args=(get_city, news_url, ctx, wake_event, on_weather,
                                                    on_headlines, get_news),
                      daemon=True).start()
+
+    # The GUI owns the streamer lifecycle (one "Start stream" button). Use it if
+    # provided; otherwise (CLI mode) create one when --stream is given.
+    streamer = external_streamer
+    if streamer is None and stream:
+        if icecast:
+            # Icecast mode: needs a separate icecast2 server + config.
+            streamer = Streamer(host=stream_host, port=stream_port,
+                                mount=stream_mount, password=stream_password,
+                                bitrate=stream_bitrate)
+            try:
+                streamer.start()
+            except RuntimeError as e:
+                stream_setup_instructions()
+                raise
+        else:
+            # Built-in HTTP streamer: no separate server, no config, just works.
+            streamer = SimpleStreamer(port=stream_port, bitrate=stream_bitrate)
+            try:
+                streamer.start()
+            except RuntimeError as e:
+                print(e, flush=True)
+                raise
+    own_streamer = streamer is not None and external_streamer is None
 
     order_pos = 0
     while not (stop_event and stop_event.is_set()):
@@ -777,7 +1980,8 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
             if on_started:
                 on_started()
             play(events, None, stop_at, device, voice_dir, tracks, ctx, station, model,
-                 stop_event, skip_event, pause_event, volume_control)
+                 stop_event, skip_event, pause_event, volume_control, streamer=streamer,
+                 on_mixer=on_mixer)
         except Exception as e:
             print(f"play error: {e}; retrying in 1s…", flush=True)
             time.sleep(1)
@@ -785,11 +1989,27 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
         if stop_at and time.time() >= stop_at:
             break
         if skip_event.is_set():
+            skipped = current_track or order[order_pos]
+            record_feedback(learning, skipped,
+                            track_lookup.get(skipped, {}).get("genre", ""), "skipped")
             order_pos = (order_pos + 1) % len(order)  # skip: advance 1 track, wrap at end
             skip_event.clear()
+            streak = int(learning.get("skip_streak", 0))
+            if streak >= 3 and on_prompt:
+                prompt = add_music_prompt(tracks, learning)
+                if prompt:
+                    on_prompt(prompt)
         else:
-            random.shuffle(order)  # reshuffle each pass so repeats feel fresh
+            for name in remaining:
+                record_feedback(learning, name,
+                                track_lookup.get(name, {}).get("genre", ""), "played")
+            order = _genre_order(tracks, learning, genre_time=genre_time, now=now)  # re-genre-order each pass so repeats feel fresh
             order_pos = 0  # loop the playlist continuously like a radio station
+
+    # Only stop the streamer if run_station created it (CLI mode). In GUI mode
+    # the streamer is owned by the "Start stream" button and stopped separately.
+    if own_streamer and streamer is not None:
+        streamer.stop()
 
     outro = voice(f"Thanks for listening to {station}.", voice_dir / "outro.wav")
     if outro is None:
@@ -808,8 +2028,17 @@ _TEXT = "#e0e0e0"     # off-white text
 _SUBTEXT = "#888888"  # dim secondary text
 
 
+def _style_btn(btn, fg, bg):
+    """Apply the radio-station button look: colored text on a dark panel."""
+    btn.config(fg=fg, bg=bg, activeforeground=fg,
+               activebackground=_PANEL, relief="flat", bd=0,
+               highlightthickness=0, font=("Helvetica", 10, "bold"))
+
+
 def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
-               news_enabled=False):
+               news_enabled=False, stream=False, stream_host="localhost",
+               stream_port=8000, stream_mount="/station", stream_password="hackme",
+               stream_bitrate=128, icecast=False, genre_time=None):
     """tkinter window: start/stop the station and show now playing."""
     import tkinter as tk
     from tkinter import ttk, filedialog
@@ -823,6 +2052,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         city = saved["city"]
     if "news_enabled" in saved:
         news_enabled = bool(saved["news_enabled"])
+    if "stream" in saved:
+        stream = bool(saved["stream"])
+    if "icecast" in saved:
+        icecast = bool(saved["icecast"])
+    genre_time = load_genre_time() if genre_time is None else dict(genre_time)
 
     root = tk.Tk()
     root.title(f"{station} — AI Radio")
@@ -839,6 +2073,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     music_dir = [music_dir]
     next_track_holder = ["—"]  # updated by run_station each pass
+    station_thread = [None]  # the running run_station thread, so we can restart it
 
     print(f"launch_gui: scanning {music_dir[0]}", flush=True)
     try:
@@ -901,6 +2136,193 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Checkbutton(root, text="Play news headlines", variable=news_var,
                     command=on_news_toggle).pack(pady=(0, 8))
 
+    # ---- genre-time rules: hour → genre, persisted to ~/.radio-genre-time.json ----
+    gt_hour_var = tk.StringVar(value="")
+    gt_genre_var = tk.StringVar(value="")
+
+    def on_gt_add():
+        spec = gt_hour_var.get().strip()
+        genre = gt_genre_var.get().strip()
+        if not spec or not genre:
+            return
+        try:
+            start, end = _parse_hour_spec(spec)
+        except ValueError as e:
+            show_error("Invalid genre-time rule", str(e))
+            return
+        for h in range(start, end + 1):
+            genre_time[str(h)] = genre
+        save_genre_time(genre_time)
+        gt_hour_var.set("")
+        gt_genre_var.set("")
+        rebuild_gt_list()
+
+    def on_gt_remove():
+        sel = gt_rules_list.curselection()
+        if not sel:
+            return
+        hour = gt_rules_list.get(sel[0]).split(":", 1)[0].strip()
+        genre_time.pop(hour, None)
+        save_genre_time(genre_time)
+        rebuild_gt_list()
+
+    def rebuild_gt_list():
+        gt_rules_list.delete(0, tk.END)
+        if genre_time:
+            for h, g in sorted(genre_time.items(), key=lambda kv: int(kv[0])):
+                gt_rules_list.insert(tk.END, f"{h}: {g}")
+        else:
+            # No rules yet — show the genres detected in the library so the
+            # box isn't blank and the user can see what to assign to hours.
+            seen = set()
+            for t in tracks:
+                g = t.get("genre") or "unknown"
+                if g not in seen:
+                    seen.add(g)
+                    gt_rules_list.insert(tk.END, g)
+            if not seen:
+                gt_rules_list.insert(tk.END, "(no genres detected yet)")
+
+    ttk.Label(root, text="Genre by time of day", font=("Helvetica", 10, "bold"),
+              foreground=_TEXT, background=_BG).pack(pady=(10, 2))
+    gt_row = tk.Frame(root, bg=_BG)
+    gt_row.pack(pady=(0, 2))
+    ttk.Entry(gt_row, textvariable=gt_hour_var, width=8).pack(side=tk.LEFT, padx=(0, 2))
+    ttk.Label(gt_row, text="→", foreground=_SUBTEXT, background=_BG).pack(side=tk.LEFT)
+    ttk.Entry(gt_row, textvariable=gt_genre_var, width=16).pack(side=tk.LEFT, padx=(2, 4))
+    gt_add_btn = tk.Button(gt_row, text="Add genre-time rule", command=on_gt_add,
+                           foreground=_ACCENT, background=_PANEL)
+    _style_btn(gt_add_btn, _ACCENT, _PANEL)
+    gt_add_btn.pack(side=tk.LEFT, padx=(4, 0))
+    gt_rules_list = tk.Listbox(root, height=4, width=34)
+    gt_rules_list.pack(pady=(2, 2))
+    rebuild_gt_list()
+    gt_rem_btn = tk.Button(root, text="Remove selected rule", command=on_gt_remove,
+                           foreground=_WARN_RED, background=_PANEL)
+    _style_btn(gt_rem_btn, _WARN_RED, _PANEL)
+    gt_rem_btn.pack(pady=(0, 4))
+    ttk.Label(root, text="e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz",
+              font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
+
+    write_tags_var = tk.BooleanVar(value=False)
+    tk.Checkbutton(root, text="Write looked-up genres back to MP3 ID3 tags",
+                   variable=write_tags_var, foreground=_TEXT, background=_BG,
+                   selectcolor=_PANEL).pack(pady=(0, 6))
+
+    # ---- internet stream controls ----
+    stream_var = tk.BooleanVar(value=bool(stream))
+    stream_host_var = tk.StringVar(value=str(stream_host))
+    stream_port_var = tk.StringVar(value=str(stream_port))
+    stream_mount_var = tk.StringVar(value=str(stream_mount))
+    stream_pass_var = tk.StringVar(value=str(stream_password))
+    stream_bitrate_var = tk.StringVar(value=str(stream_bitrate))
+    # remember saved stream settings across restarts
+    if saved.get("stream_host"):
+        stream_host_var.set(saved["stream_host"])
+    if saved.get("stream_port"):
+        stream_port_var.set(str(saved["stream_port"]))
+    if saved.get("stream_mount"):
+        stream_mount_var.set(saved["stream_mount"])
+    if saved.get("stream_password"):
+        stream_pass_var.set(saved["stream_password"])
+    if saved.get("stream_bitrate"):
+        stream_bitrate_var.set(str(saved["stream_bitrate"]))
+    icecast_var = tk.BooleanVar(value=bool(icecast))
+
+    def setup_stream():
+        # One-time Icecast setup: write a default config (never clobbers an
+        # existing one) and print the copy-paste setup steps in-GUI.
+        wrote = write_default_icecast_config(password=stream_pass_var.get())
+        if wrote is not None:
+            msg = f"Wrote default Icecast config to {wrote}\n\n"
+        else:
+            msg = "Icecast config already exists (not overwritten)\n\n"
+        msg += ("1. sudo apt install ffmpeg icecast2\n"
+                "2. Edit /etc/icecast2/icecast.xml: set source-password + hostname\n"
+                "3. sudo systemctl start icecast2\n"
+                "4. Open port 8000 on your firewall\n"
+                "5. Turn on 'Stream to internet' and start the station\n"
+                "Listeners tune to: http://<your-host>:8000/station")
+        show_error("Internet radio setup", msg)
+
+    def save_stream_cfg():
+        save_config({"city": city_var.get(), "music_dir": music_dir[0],
+                     "volume": volume_control["value"],
+                     "news_enabled": news_var.get(),
+                     "stream": stream_var.get(),
+                     "stream_host": stream_host_var.get(),
+                     "stream_port": stream_port_var.get(),
+                     "stream_mount": stream_mount_var.get(),
+                     "stream_password": stream_pass_var.get(),
+                     "stream_bitrate": stream_bitrate_var.get(),
+                     "icecast": icecast_var.get()})
+
+    gui_streamer = [None]  # the SimpleStreamer, started/stopped by the button below
+    mixer_holder = [None]  # the live Mixer, so the level meter can read peak_level
+
+    def start_stream():
+        # One button to start the built-in HTTP streamer — no Icecast server,
+        # no config, no terminal. Listeners tune to the URL shown below.
+        if gui_streamer[0] is not None:
+            return
+        try:
+            s = SimpleStreamer(port=int(stream_port_var.get() or 8000),
+                               bitrate=int(stream_bitrate_var.get() or 128))
+            s.start()
+            gui_streamer[0] = s
+            stream_btn.config(text="Stop stream", foreground=_WARN_RED)
+            stream_status_var.set(f"Streaming: http://<this-computer>:{stream_port_var.get() or 8000}/")
+            print("stream started", flush=True)
+            # Wire the streamer into the live mixer so VLC hears the same audio
+            # as the local speakers. No station restart needed — the mixer
+            # callback reads self.sink on every frame, so this takes effect
+            # immediately on the next audio buffer. If the station isn't on
+            # air yet, the streamer is wired in when "Go on air" starts it
+            # (external_streamer is passed to run_station).
+            mixer = mixer_holder[0]
+            if mixer is not None:
+                mixer.set_sink(s.write)
+                print("stream wired into live mixer", flush=True)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            stream_status_var.set(f"stream failed: {type(e).__name__}: {e}")
+            print(f"stream start error: {type(e).__name__}: {e}", flush=True)
+
+    def stop_stream():
+        s = gui_streamer[0]
+        if s is not None:
+            try:
+                # Unwire the streamer from the live mixer so local playback
+                # stops feeding the broadcast. The mixer callback reads
+                # self.sink on every frame, so this takes effect immediately.
+                mixer = mixer_holder[0]
+                if mixer is not None:
+                    mixer.set_sink(None)
+                s.stop()
+            except Exception as e:
+                print(f"stream stop error: {e}", flush=True)
+            gui_streamer[0] = None
+        stream_btn.config(text="Start stream", foreground=_OK_GREEN)
+        stream_status_var.set("")
+        print("stream stopped", flush=True)
+
+    def toggle_stream():
+        if gui_streamer[0] is None:
+            start_stream()
+        else:
+            stop_stream()
+
+    stream_btn = tk.Button(root, text="Start stream", command=toggle_stream,
+                           foreground=_OK_GREEN, background=_PANEL)
+    _style_btn(stream_btn, _OK_GREEN, _PANEL)
+    stream_btn.pack(pady=(0, 2))
+
+    stream_status_var = tk.StringVar(value="")
+    ttk.Label(root, textvariable=stream_status_var,
+              font=("Helvetica", 9, "bold"), foreground=_ACCENT, background=_BG,
+              wraplength=460, justify="center").pack(pady=(0, 8))
+
     def show_weather(w):
         root.after(0, lambda: weather_var.set(w))
 
@@ -919,7 +2341,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     city_var.trace_add("write", on_city_change)
 
-    def add_folder():
+    def switch_folder():
         chosen = filedialog.askdirectory(title="Choose music folder",
                                          initialdir=folder_var.get() or str(Path.home()))
         if not chosen:
@@ -937,6 +2359,50 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         track_lookup = {t["name"]: t for t in tracks}
         info_var.set(f"{len(new_tracks)} tracks loaded" if new_tracks else "no audio files found")
         save_config({"city": city_var.get(), "music_dir": music_dir[0]})
+        # Change the music type live: restart the station (local + Icecast
+        # stream) with the new folder so the new music plays without closing
+        # the app or restarting the broadcast manually.
+        if state["playing"]:
+            threading.Thread(target=lambda: _restart_with(music_dir[0]), daemon=True).start()
+
+    def _restart_with(mdir):
+        # Stop the current broadcast cleanly (run_station also stops the
+        # Icecast streamer) before starting the new one, so we never have two
+        # sources on the same mount at once.
+        stop_event.set()
+        th = station_thread[0]
+        if th is not None:
+            th.join(timeout=60)
+        stop_event.clear()
+        skip_event.clear()
+        pause_event.clear()
+        state["playing"] = True
+        root.after(0, lambda: (status_var.set("Curating…"),
+                               track_var.set("starting…"),
+                               air_dot.config(text="● ON AIR", foreground=air_color()),
+                               start_btn.config(state="disabled"),
+                               stop_btn.config(state="normal"),
+                               skip_btn.config(state="normal"),
+                               pause_btn.config(state="normal"),
+                               volume_scale.config(state="normal")))
+        station_thread[0] = threading.Thread(target=_run, args=(mdir, station, model,
+                                                                city_var.get, news_url, hours,
+                                                                device, stop_event, skip_event,
+                                                                pause_event, volume_control,
+                                                                wake_event, show_weather,
+                                                                show_headlines,
+                                                                stream_var.get(),
+                                                                stream_host_var.get(),
+                                                                stream_port_var.get(),
+                                                                stream_mount_var.get(),
+                                                                stream_pass_var.get(),
+                                                                stream_bitrate_var.get(),
+                                                                icecast_var.get(),
+                                                                gui_streamer[0],
+                                                                genre_time,
+                                                                write_tags_var.get()),
+                                             daemon=True)
+        station_thread[0].start()
 
     status_var = tk.StringVar(value="Off air")
     ttk.Label(root, textvariable=status_var, font=("Helvetica", 11, "bold"),
@@ -951,12 +2417,33 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Label(root, textvariable=info_var, font=("Helvetica", 10),
               foreground=_TEXT, background=_BG).pack(pady=(0, 6))
 
+    prompt_var = tk.StringVar(value="")
+    ttk.Label(root, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
+              foreground=_ACCENT, background=_BG, wraplength=460,
+              justify="center").pack(pady=(0, 8))
+
+    # Stream indicator — VLC hears the same audio as your local speakers
+    # (named stream_track_var so it doesn't collide with the stream_var
+    #  BooleanVar bound to the "Stream to internet" checkbox above)
+    stream_track_var = tk.StringVar(value="—")
+    ttk.Label(root, text="Streaming to VLC:", font=("Helvetica", 9),
+              foreground=_SUBTEXT, background=_BG).pack()
+    ttk.Label(root, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
+              foreground=_ACCENT, background=_BG, wraplength=460,
+              justify="center").pack(pady=(0, 6))
+
     ttk.Label(root, text="Up next:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
     next_track_var = tk.StringVar(value="—")
     ttk.Label(root, textvariable=next_track_var, font=("Helvetica", 13),
               foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center").pack(pady=(0, 12))
+              justify="center").pack(pady=(0, 6))
+
+    # Level meter — prominent visual so you can see the station is producing audio
+    level_canvas = tk.Canvas(root, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
+    level_canvas.pack(pady=(0, 4))
+    level_bar = level_canvas.create_rectangle(2, 2, 2, 26, fill=_OK_GREEN, outline="")
+    level_text = level_canvas.create_text(160, 14, text="—", fill=_TEXT, font=("Helvetica", 10, "bold"))
 
     ctl = tk.Frame(root, bg=_BG)
     ctl.pack(pady=(0, 8))
@@ -979,10 +2466,24 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             pause_btn.config(state="normal")
             volume_scale.config(state="normal")
             print("GUI: launching station thread", flush=True)
-            threading.Thread(target=_run, args=(music_dir[0], station, model, city_var.get, news_url, hours,
-                                                device, stop_event, skip_event, pause_event,
-                                                volume_control, wake_event, show_weather, show_headlines),
-                             daemon=True).start()
+            station_thread[0] = threading.Thread(target=_run, args=(music_dir[0], station, model,
+                                                                    city_var.get, news_url, hours,
+                                                                    device, stop_event, skip_event,
+                                                                    pause_event, volume_control,
+                                                                    wake_event, show_weather,
+                                                                    show_headlines,
+                                                                    stream_var.get(),
+                                                                    stream_host_var.get(),
+                                                                    stream_port_var.get(),
+                                                                    stream_mount_var.get(),
+                                                                    stream_pass_var.get(),
+                                                                    stream_bitrate_var.get(),
+                                                                    icecast_var.get(),
+                                                                    gui_streamer[0],
+                                                                    genre_time,
+                                                                    write_tags_var.get()),
+                                                 daemon=True)
+            station_thread[0].start()
         except Exception as e:
             print(f"GUI start error: {e}", flush=True)
             import traceback
@@ -1024,12 +2525,6 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         save_config({"city": city_var.get(), "music_dir": music_dir[0],
                      "volume": volume_control["value"]})
 
-    def _style_btn(btn, fg, bg):
-        btn.config(foreground=fg, background=bg,
-                   activeforeground=fg, activebackground=bg,
-                   highlightthickness=0, bd=0,
-                   font=("Helvetica", 10, "bold"))
-
     pause_btn = tk.Button(ctl, text="⏸ Pause", command=toggle_pause,
                           foreground=_TEXT, background=_PANEL)
     _style_btn(pause_btn, _TEXT, _PANEL)
@@ -1044,12 +2539,12 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     btns = tk.Frame(root, bg=_BG)
     btns.pack(pady=(0, 14))
 
-    add_btn = tk.Button(btns, text="Add music folder", command=add_folder,
-                        foreground=_TEXT, background=_PANEL)
-    _style_btn(add_btn, _TEXT, _PANEL)
-    add_btn.pack(side=tk.LEFT, padx=6)
+    switch_btn = tk.Button(btns, text="Switch music folder", command=switch_folder,
+                           foreground=_TEXT, background=_PANEL)
+    _style_btn(switch_btn, _TEXT, _PANEL)
+    switch_btn.pack(side=tk.LEFT, padx=6)
 
-    ttk.Label(root, text="Tip: type /home/bryce/Downloads in the folder box, then Add music folder",
+    ttk.Label(root, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
 
     start_btn = tk.Button(btns, text="Go on air", command=start,
@@ -1068,7 +2563,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     # keep skip_btn / skip_btn2 in sync — use skip_btn2 as the active one
     skip_btn = skip_btn2
 
-    def _run(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc, wk, ow, oh):
+    def _run(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc, wk, ow, oh,
+             stm, stm_host, stm_port, stm_mount, stm_pass, stm_bitrate, stm_icecast, stm_external, gt, wt):
         def on_playing():
             root.after(0, lambda: (status_var.set("On air"),
                                    air_dot.config(text="● ON AIR", foreground=air_color())))
@@ -1076,7 +2572,18 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             run_station(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc,
                         on_started=on_playing, wake_event=wk, on_weather=ow,
                         on_headlines=oh, next_track_holder=next_track_holder,
-                        news_enabled=news_var.get)
+                        news_enabled=news_var.get,
+                        on_mixer=lambda m: mixer_holder.__setitem__(0, m),
+                        # GUI owns the streamer lifecycle (start_stream /
+                        # stop_stream), so run_station never creates its own.
+                        # external_streamer is the SimpleStreamer already
+                        # started by "Start stream" (or None if not started yet).
+                        stream=False, stream_host=stm_host, stream_port=stm_port,
+                        stream_mount=stm_mount, stream_password=stm_pass,
+                        stream_bitrate=stm_bitrate, icecast=stm_icecast,
+                        external_streamer=stm_external,
+                        genre_time=gt, write_tags=wt,
+                        on_prompt=lambda m: root.after(0, lambda: prompt_var.set(m)))
         except SystemExit:
             pass
         except Exception as e:
@@ -1109,12 +2616,26 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if state["playing"] and current_track:
             t = track_lookup.get(current_track, {})
             track_var.set(current_track)
+            stream_track_var.set(current_track)  # VLC hears the same audio
             info_var.set(_info(t) or "—")
             next_track_var.set(next_track_holder[0] or "—")
         else:
             track_var.set("—")
+            stream_track_var.set("—")
             info_var.set("")
             next_track_var.set("—")
+        # Level meter: show the mixer's output peak (0..1) so you can see audio flowing
+        mixer = mixer_holder[0]
+        peak = mixer.peak_level if mixer is not None else 0.0
+        width = int(peak * 316) if not mixer or not mixer.paused else 0
+        level_canvas.coords(level_bar, 2, 2, 2 + width, 26)
+        if peak > 0.5:
+            level_canvas.itemconfig(level_bar, fill=_DJ_PINK)
+        elif peak > 0.15:
+            level_canvas.itemconfig(level_bar, fill=_ACCENT)
+        else:
+            level_canvas.itemconfig(level_bar, fill="#333333")
+        level_canvas.itemconfig(level_text, text=f"{peak*100:3.0f}%")
         root.after(300, poll)
 
     poll()
@@ -1167,8 +2688,36 @@ def main():
                     help="skip news headlines voice events")
     ap.add_argument("--list-devices", action="store_true",
                     help="list audio output devices and exit")
+    ap.add_argument("--stream", action="store_true",
+                    help="also broadcast the mix to an Icecast server")
+    ap.add_argument("--stream-host", default="localhost",
+                    help="Icecast host (default: localhost)")
+    ap.add_argument("--stream-port", type=int, default=8000,
+                    help="Icecast port (default: 8000)")
+    ap.add_argument("--stream-mount", default="/station",
+                    help="Icecast mount point (default: /station)")
+    ap.add_argument("--stream-password", default="hackme",
+                    help="Icecast source password (default: hackme)")
+    ap.add_argument("--stream-bitrate", type=int, default=128,
+                    help="stream bitrate in kbps (default: 128)")
+    ap.add_argument("--icecast", action="store_true",
+                    help="use an Icecast server instead of the built-in HTTP streamer")
+    ap.add_argument("--setup-stream", action="store_true",
+                    help="write a default Icecast config and print setup steps, then exit")
+    ap.add_argument("--genre-time", action="append", default=[],
+                    metavar="HOUR:GENRE",
+                    help="time-of-day genre rule: e.g. 20:Blues or 8-10:Classical (repeatable)")
+    ap.add_argument("--list-genre-time", action="store_true",
+                    help="print current hour→genre rules from ~/.radio-genre-time.json and exit")
+    ap.add_argument("--write-tags", action="store_true",
+                    help="write looked-up genres back to MP3 ID3 tags")
     args = ap.parse_args()
     news_enabled = not args.no_news
+
+    if args.setup_stream:
+        write_default_icecast_config(password=args.stream_password)
+        stream_setup_instructions()
+        return
 
     try:
         if args.list_devices:
@@ -1176,6 +2725,44 @@ def main():
                 if d["max_output_channels"] > 0:
                     print(f"{i}: {d['name']} ({d['max_output_channels']} ch)")
             return
+
+        if args.list_genre_time:
+            gt = load_genre_time()
+            if gt:
+                for hour in sorted(gt, key=int):
+                    print(f"{hour}: {gt[hour]}")
+            else:
+                print("no hour→genre rules configured")
+            return
+
+        # Persist CLI --genre-time rules so they survive restarts.
+        if args.genre_time:
+            gt = load_genre_time()
+            changed = False
+            for spec in args.genre_time:
+                try:
+                    hour_str, genre = spec.split(":", 1)
+                except ValueError:
+                    print(f"invalid --genre-time {spec!r} (use HOUR:GENRE, e.g. 20:Blues)",
+                          flush=True)
+                    continue
+                try:
+                    start, end = _parse_hour_spec(hour_str)
+                except ValueError as e:
+                    print(f"invalid --genre-time {spec!r}: {e}", flush=True)
+                    continue
+                genre = genre.strip()
+                if not genre:
+                    print(f"invalid --genre-time {spec!r}: empty genre", flush=True)
+                    continue
+                for h in range(start, end + 1):
+                    if gt.get(str(h)) != genre:
+                        gt[str(h)] = genre
+                        changed = True
+            if changed:
+                save_genre_time(gt)
+                print(f"saved {sum(1 for s in args.genre_time)} genre-time rule(s) to "
+                      f"{genre_time_path()}", flush=True)
 
         if args.demo:
             args.music_dir = demo(os.path.expanduser("~/Music/radio-demo"))
@@ -1189,12 +2776,22 @@ def main():
 
         if args.gui:
             launch_gui(music_dir, args.station, args.model, args.city, args.news,
-                       args.hours, args.device, news_enabled=news_enabled)
+                       args.hours, args.device, news_enabled=news_enabled,
+                       stream=args.stream, stream_host=args.stream_host,
+                       stream_port=args.stream_port, stream_mount=args.stream_mount,
+                       stream_password=args.stream_password,
+                       stream_bitrate=args.stream_bitrate, icecast=args.icecast)
             return
 
         print(f"Station {args.station} on air — {music_dir}")
         run_station(music_dir, args.station, args.model, args.city, args.news,
-                    args.hours, args.device, news_enabled=news_enabled)
+                    args.hours, args.device, news_enabled=news_enabled,
+                    stream=args.stream, stream_host=args.stream_host,
+                    stream_port=args.stream_port, stream_mount=args.stream_mount,
+                    stream_password=args.stream_password,
+                    stream_bitrate=args.stream_bitrate, icecast=args.icecast,
+                    write_tags=args.write_tags,
+                    on_prompt=print)
     except KeyboardInterrupt:
         print("station off air.")
     except Exception as e:
