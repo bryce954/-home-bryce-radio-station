@@ -1409,12 +1409,12 @@ def format_clock_events(from_t, to_t, station, ctx, news_enabled=True):
             events.append({"event_type": "voice", "kind": "news", "track": None,
                            "track_line": "", "start": float(mark), "gain": VOICE_GAIN,
                            "is_voice": True, "audio": None})
-        if minute in STATION_ID_AT:
-            events.append({"event_type": "voice", "kind": "station_id", "track": None,
+        if minute in WEATHER_AT and news_enabled:
+            events.append({"event_type": "voice", "kind": "weather", "track": None,
                            "track_line": "", "start": float(mark), "gain": VOICE_GAIN,
                            "is_voice": True, "audio": None})
-        if minute in WEATHER_AT:
-            events.append({"event_type": "voice", "kind": "weather", "track": None,
+        if minute in STATION_ID_AT:
+            events.append({"event_type": "voice", "kind": "station_id", "track": None,
                            "track_line": "", "start": float(mark), "gain": VOICE_GAIN,
                            "is_voice": True, "audio": None})
         mark += 900
@@ -1703,6 +1703,8 @@ def refresh_context(city, news_url, ctx, wake_event=None, on_weather=None,
                 print(f"(news unavailable: {e})", flush=True)
                 ctx["headlines"] = []
         else:
+            # News is off — clear any stale headlines so no news voice events
+            # can be built from a previously fetched feed.
             ctx["headlines"] = []
         if wake_event is not None:
             wake_event.wait(WEATHER_REFRESH)
@@ -2282,6 +2284,50 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     root.resizable(True, True)
     root.configure(bg=_BG)
     wrap_labels = []  # labels whose wraplength tracks the window width
+    font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
+    ref_width = [600]  # width at which base font sizes were chosen
+
+    def scale_content(_e=None):
+        # Make fonts shrink/grow with the window so the whole UI still fits
+        # smaller, with the scrollbar as a last resort when content overflows.
+        try:
+            w = canvas.winfo_width()
+        except Exception:
+            return
+        if w <= 1:
+            return
+        scale = max(0.55, min(1.6, w / ref_width[0]))
+        for widget, base in font_widgets:
+            try:
+                name, size, *rest = base
+                new_font = (name, max(8, int(size * scale))) + tuple(rest)
+                widget.config(font=new_font)
+            except Exception:
+                pass
+        # reflow wrapped labels to the narrower window width
+        try:
+            wr = max(220, w - 40)
+        except Exception:
+            wr = 460
+        for lbl in wrap_labels:
+            try:
+                lbl.config(wraplength=wr)
+            except Exception:
+                pass
+
+    last_width = [0]
+
+    def on_canvas_config(event):
+        w = event.width
+        # stretch the inner content frame to canvas width so labels wrap
+        # narrower as the window shrinks (everything fits, smaller)
+        try:
+            canvas.itemconfig(content_win, width=w)
+        except Exception:
+            pass
+        if w != last_width[0]:
+            last_width[0] = w
+            scale_content()
 
     # Scrollable container so the whole UI still fits when the window is made
     # shorter than the content (nothing gets cut off at the bottom).
@@ -2294,8 +2340,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         "<Configure>",
         lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
     )
-    canvas.create_window((0, 0), window=content, anchor="nw")
+    content_win = canvas.create_window((0, 0), window=content, anchor="nw")
     canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.bind("<Configure>", on_canvas_config)
     canvas.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
@@ -2332,8 +2379,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
 
     # station name
-    ttk.Label(content, text=station, font=("Helvetica", 24, "bold"),
-              foreground=_ACCENT, background=_BG).pack(pady=(18, 2))
+    station_lbl = ttk.Label(content, text=station, font=("Helvetica", 24, "bold"),
+              foreground=_ACCENT, background=_BG)
+    station_lbl.pack(pady=(18, 2))
+    font_widgets.append((station_lbl, ("Helvetica", 24, "bold")))
     ttk.Label(content, text="AI Radio Station", font=("Helvetica", 11),
               foreground=_SUBTEXT, background=_BG).pack(pady=(0, 10))
 
@@ -2341,6 +2390,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     air_dot = tk.Label(content, text="● OFF AIR", font=("Helvetica", 12, "bold"),
                        foreground=_WARN_RED, background=_BG)
     air_dot.pack(pady=(0, 14))
+    font_widgets.append((air_dot, ("Helvetica", 12, "bold")))
 
     # music folder
     folder_var = tk.StringVar(value=str(music_dir[0]))
@@ -2363,6 +2413,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
               justify="center")
     headlines_lbl.pack(pady=(0, 2))
     wrap_labels.append(headlines_lbl)
+    font_widgets.append((headlines_lbl, ("Helvetica", 9)))
 
     news_var = tk.BooleanVar(value=news_enabled)
 
@@ -2399,12 +2450,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         set_request(text)
         last_request_var.set("Last request: " + text)
         request_var.set("")
-        # If the station is playing, interrupt the current track so the request
-        # is picked up on the next pass instead of waiting for the whole pass
-        # to finish (run_station only calls take_request() once per pass, and
-        # play() blocks until the pass completes).
-        if state["playing"]:
-            skip_event.set()
+        # Chatting is purely conversational — it does NOT interrupt the music.
+        # run_station only calls take_request() once per pass, so the request is
+        # picked up on the next track, mid-playback at worst.
         # Get the DJ's spoken confirmation from the local ollama LLM (nothing
         # leaves the machine), then append it to the chat so the listener hears
         # back that the request is being handled.
@@ -2417,8 +2465,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             root.after(0, lambda: append_chat("DJ", reply))
         threading.Thread(target=_reply, daemon=True).start()
 
-    ttk.Label(content, text="Chat with the DJ", font=("Helvetica", 10, "bold"),
-              foreground=_TEXT, background=_BG).pack(pady=(8, 2))
+    chat_title = ttk.Label(content, text="Chat with the DJ", font=("Helvetica", 10, "bold"),
+              foreground=_TEXT, background=_BG)
+    chat_title.pack(pady=(8, 2))
+    font_widgets.append((chat_title, ("Helvetica", 10, "bold")))
     chat_frame = tk.Frame(content, bg=_BG)
     chat_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=(0, 2))
     chat_txt = tk.Text(chat_frame, height=8, wrap="word",
@@ -2491,8 +2541,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             if not seen:
                 gt_rules_list.insert(tk.END, "(no genres detected yet)")
 
-    ttk.Label(content, text="Genre by time of day", font=("Helvetica", 10, "bold"),
-              foreground=_TEXT, background=_BG).pack(pady=(10, 2))
+    gt_header = ttk.Label(content, text="Genre by time of day", font=("Helvetica", 10, "bold"),
+              foreground=_TEXT, background=_BG)
+    gt_header.pack(pady=(10, 2))
+    font_widgets.append((gt_header, ("Helvetica", 10, "bold")))
     gt_row = tk.Frame(content, bg=_BG)
     gt_row.pack(pady=(0, 2))
     ttk.Entry(gt_row, textvariable=gt_hour_var, width=8).pack(side=tk.LEFT, padx=(0, 2))
@@ -2715,8 +2767,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         station_thread[0].start()
 
     status_var = tk.StringVar(value="Off air")
-    ttk.Label(content, textvariable=status_var, font=("Helvetica", 11, "bold"),
-              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 10))
+    status_lbl = ttk.Label(content, textvariable=status_var, font=("Helvetica", 11, "bold"),
+              foreground=_SUBTEXT, background=_BG)
+    status_lbl.pack(pady=(0, 10))
+    font_widgets.append((status_lbl, ("Helvetica", 11, "bold")))
 
     ttk.Label(content, text="Now playing:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
@@ -2726,6 +2780,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
               justify="center")
     track_lbl.pack()
     wrap_labels.append(track_lbl)
+    font_widgets.append((track_lbl, ("Helvetica", 16, "bold")))
     ttk.Label(content, textvariable=info_var, font=("Helvetica", 10),
               foreground=_TEXT, background=_BG).pack(pady=(0, 6))
 
@@ -2735,6 +2790,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
               justify="center")
     prompt_lbl.pack(pady=(0, 8))
     wrap_labels.append(prompt_lbl)
+    font_widgets.append((prompt_lbl, ("Helvetica", 9, "bold")))
 
     # Stream indicator — VLC hears the same audio as your local speakers
     # (named stream_track_var so it doesn't collide with the stream_var
@@ -2747,6 +2803,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
               justify="center")
     stream_track_lbl.pack(pady=(0, 6))
     wrap_labels.append(stream_track_lbl)
+    font_widgets.append((stream_track_lbl, ("Helvetica", 12, "bold")))
 
     ttk.Label(content, text="Up next:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
@@ -2756,6 +2813,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
               justify="center")
     next_track_lbl.pack(pady=(0, 6))
     wrap_labels.append(next_track_lbl)
+    font_widgets.append((next_track_lbl, ("Helvetica", 13)))
 
     # Level meter — prominent visual so you can see the station is producing audio
     level_canvas = tk.Canvas(content, width=320, height=28, bg="#1a1a1a", highlightthickness=0)
