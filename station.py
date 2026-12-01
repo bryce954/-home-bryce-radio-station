@@ -36,7 +36,6 @@ import select
 import tempfile
 import threading
 import time
-import webbrowser
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -379,8 +378,6 @@ def _refresh_metadata(tracks, music_dir, write_tags=False):
         learning = load_learning()
         suggestions = suggest_downloads(tracks, learning)
         write_crate_report(tracks, learning, suggestions=suggestions)
-        if suggestions:
-            open_suggestions_in_browser(suggestions, DEFAULT_STATION)
     except Exception:
         pass
 
@@ -868,9 +865,12 @@ def dj_chat(listener_text, station, model):
         f"You are a friendly radio DJ on {station}. It's {now}. "
         f"A listener just said: \"{listener_text}\". "
         f"Reply in ONE short, punchy, conversational sentence as a DJ on the air "
-        f"would. If they asked for a song or artist, confirm you'll play it next. "
-        f"If they asked for advice or a recommendation (like what music to add to "
-        f"the crate), actually answer it — suggest a genre, artist, or style. "
+        f"would. "
+        f"If they asked for a song or artist to hear next, confirm you'll play it. "
+        f"If they asked for a recommendation or what music to download or add to "
+        f"the crate, actually give them a suggestion — name a genre, artist, or "
+        f"style they could get (e.g. 'Try some 90s punk rock' or 'Add some classic "
+        f"blues'). Do NOT ask them what they want — you are the one recommending. "
         f"Otherwise just chat back naturally. "
         f"No bullet points, no quotes, no emojis, no stage directions, no "
         f"mentioning you're an AI.\n"
@@ -2058,45 +2058,6 @@ def write_crate_report(tracks, learning, path=None, suggestions=None):
     return path
 
 
-def open_suggestions_in_browser(suggestions, station):
-    """Render the AI's download suggestions as a small HTML page and open the
-    default browser so the user can see (and click) what to add next."""
-    rows = ""
-    for s in suggestions:
-        year = f" ({s['year']})" if s.get("year") else ""
-        genre = f" [{s['genre']}]" if s.get("genre") else ""
-        reason = html.escape(s.get("reason", ""))
-        rows += (
-            f"<tr><td>{html.escape(s.get('artist', ''))}</td>"
-            f"<td>{html.escape(s.get('album', ''))}{year}</td>"
-            f"<td>{html.escape(s.get('genre', ''))}</td>"
-            f"<td>{reason}</td></tr>"
-        )
-    html_doc = f"""\
-<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>{station} — Download suggestions</title>
-<style>
-body{{font-family:sans-serif;background:#111;color:#eee;padding:2rem;}}
-h1{{color:#0ff;}}
-table{{border-collapse:collapse;width:100%;margin-top:1rem;}}
-th,td{{border:1px solid #444;padding:.5rem;text-align:left;}}
-th{{background:#222;color:#0ff;}}
-tr:nth-child(even){{background:#1a1a1a;}}
-</style>
-</head><body>
-<h1>{html.escape(station)} — what to download next</h1>
-<p>The local AI picked these based on your library's genres, artists, and play/skip history.</p>
-<table><thead><tr><th>Artist</th><th>Album</th><th>Genre</th><th>Why</th></tr></thead>
-<tbody>{rows}</tbody></table>
-</body></html>"""
-    path = Path.home() / ".radio_suggestions.html"
-    try:
-        path.write_text(html_doc)
-        webbrowser.open(f"file://{path}")
-    except Exception as e:
-        print(f"(could not open suggestions browser: {e})", flush=True)
-
-
 def run_station(music_dir, station, model, city, news_url, hours, device=None,
                 stop_event=None, skip_event=None, pause_event=None,
                 volume_control=None, on_started=None, wake_event=None,
@@ -2135,11 +2096,6 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     report_path = write_crate_report(tracks, learning, suggestions=suggs)
     print(f"Crate report saved to {report_path} (you can copy the suggestions from there)")
     prompt = add_music_prompt(tracks, learning)
-    if suggs and on_prompt:
-        top = suggs[0]
-        year = f" ({top['year']})" if top["year"] else ""
-        prompt = (prompt + " " if prompt else "") + \
-            f"Suggested to download: {top['artist']} — {top['album']}{year} [{top['genre']}] ({top['reason']})"
     if prompt and on_prompt:
         on_prompt(prompt)
 
