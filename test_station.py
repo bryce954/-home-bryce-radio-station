@@ -635,6 +635,39 @@ def test_llm_intro_without_previous_track_has_no_segue():
     assert "The previous track was" not in sent["body"]
 
 
+def test_dj_chat_returns_ollama_reply():
+    orig_urlopen = station.urllib.request.urlopen
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"message": {"content": "I\'ll play some punk next on Bryce FM."}}'
+
+    station.urllib.request.urlopen = lambda *a, **k: _Resp()
+    try:
+        reply = station.dj_chat("play some punk", "Bryce FM", "llama3.2")
+    finally:
+        station.urllib.request.urlopen = orig_urlopen
+    assert reply == "I'll play some punk next on Bryce FM."
+
+
+def test_dj_chat_falls_back_when_ollama_offline():
+    orig_urlopen = station.urllib.request.urlopen
+    station.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
+        Exception("offline")
+    )
+    try:
+        reply = station.dj_chat("play some punk", "Bryce FM", "llama3.2")
+    finally:
+        station.urllib.request.urlopen = orig_urlopen
+    assert reply.startswith("You got it")
+
+
 def test_genre_order_weights_by_learning():
     home = Path(tempfile.mkdtemp()) / "learn_home"
     home.mkdir()
