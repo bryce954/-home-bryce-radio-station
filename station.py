@@ -301,7 +301,7 @@ def default_music_dir():
 
 def scan(music_dir, write_tags=False):
     load_mb_cache()  # reused MusicBrainz + ollama lookups, persists across runs
-    files = sorted(p for p in Path(music_dir).iterdir()
+    files = sorted(p for p in Path(music_dir).rglob("*")
                    if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
     cache_path = Path(music_dir) / CACHE
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}

@@ -44,6 +44,27 @@ def test_default_music_dir_falls_back_to_music():
             station.Path.home = Path.home
 
 
+def test_scan_recurses_into_subfolders():
+    # Music in nested subfolders should still be discovered (rglob, not iterdir).
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "music"
+        (root / "Artist A" / "Album A").mkdir(parents=True)
+        (root / "top.mp3").write_bytes(b"")
+        (root / "Artist A" / "Album A" / "deep.mp3").write_bytes(b"")
+
+        class _Info:
+            duration = 1.0
+
+        orig_info = station.sf.info
+        station.sf.info = lambda path: _Info()
+        try:
+            tracks = station.scan(root)
+        finally:
+            station.sf.info = orig_info
+        names = {t["name"] for t in tracks}
+        assert names == {"top.mp3", "deep.mp3"}, names
+
+
 def test_weather_codes_map():
     assert station.WEATHER_CODES[0] == "clear"
     assert station.WEATHER_CODES[63] == "rain"
@@ -1052,6 +1073,7 @@ def test_lookup_track_llm_fallback_parses_messy_name():
 if __name__ == "__main__":
     test_default_music_dir_picks_existing_folder()
     test_default_music_dir_falls_back_to_music()
+    test_scan_recurses_into_subfolders()
     test_launch_gui_defaults_news_off()
     test_refresh_context_reads_news_callable_each_cycle()
     test_tracks_play_to_completion_no_overlap()
