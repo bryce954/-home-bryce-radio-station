@@ -2289,14 +2289,15 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
     ref_width = [520]   # width at which base font sizes were chosen
     ref_height = [900]  # height the base content needs to fit without scrolling
-    tracked = []        # [widget, base_pack, base_font, dims] — resized with window
+    tracked = []        # [widget, base_font] — fonts shrink/grow with window
     last_size = [0, 0]
 
     def scale_content(_e=None):
-        # Shrink fonts and padding with the window so the whole UI still fits
-        # smaller; the scrollbar is the last resort when content overflows.
+        # Shrink fonts with the window so the whole UI still fits smaller,
+        # with the scrollbar as the last resort when content overflows.
         # Scale is driven by the tighter of width/height so shrinking either
-        # dimension makes everything smaller.
+        # dimension makes everything smaller. Padding/dimensions are left
+        # alone so the layout stays stable.
         try:
             w = canvas.winfo_width()
             h = canvas.winfo_height()
@@ -2307,32 +2308,12 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if w == last_size[0] and h == last_size[1]:
             return
         last_size[0], last_size[1] = w, h
-        scale = max(0.15, min(2.5, min(w / ref_width[0], h / ref_height[0])))
-        for widget, pack, base_font, dims in tracked:
+        scale = max(0.5, min(2.5, min(w / ref_width[0], h / ref_height[0])))
+        for widget, base_font in tracked:
             try:
                 if base_font:
                     name, size, *rest = base_font
-                    widget.config(font=(name, max(6, int(size * scale))) + tuple(rest))
-                pady = pack.get("pady", 0)
-                if isinstance(pady, tuple):
-                    pady = (max(0, int(pady[0] * scale)), max(0, int(pady[1] * scale)))
-                elif pady:
-                    pady = max(0, int(pady * scale))
-                padx = pack.get("padx", 0)
-                if isinstance(padx, tuple):
-                    padx = (max(0, int(padx[0] * scale)), max(0, int(padx[1] * scale)))
-                elif padx:
-                    padx = max(0, int(padx * scale))
-                widget.pack_configure(
-                    pady=pady, padx=padx,
-                    ipadx=max(0, int(pack.get("ipadx", 0) * scale)),
-                    ipady=max(0, int(pack.get("ipady", 0) * scale)),
-                )
-                for opt, base in dims.items():
-                    try:
-                        widget.config(**{opt: max(1, int(base * scale))})
-                    except Exception:
-                        pass
+                    widget.config(font=(name, max(7, int(size * scale))) + tuple(rest))
             except Exception:
                 pass
         # reflow wrapped labels to the narrower window width
@@ -3041,9 +3022,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         level_canvas.itemconfig(level_text, text=f"{peak*100:3.0f}%")
         root.after(300, poll)
 
-    # Open tall enough that the whole control panel (bottom buttons included)
-    # is visible at launch; shrinking the window then scales everything down.
-    root.geometry("520x950")
+    # Open tall enough that the whole control panel is visible at launch;
+    # shrinking the window then scales fonts down, and the scrollbar lets
+    # you reach anything that still overflows.
+    root.geometry("640x1000")
+    root.minsize(420, 600)
     root.bind("<Configure>", lambda _e: scale_content())
 
     # Register every widget under the scrollable container so resizing shrinks
@@ -3052,25 +3035,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     import tkinter.font as tkfont
 
     def track(widget):
-        try:
-            pack = widget.pack_info()
-        except Exception:
-            pack = {}
         base_font = None
         try:
             f = tkfont.Font(font=widget.cget("font"))
             base_font = (f.cget("family"), int(f.cget("size")), f.cget("weight"), f.cget("slant"))
         except Exception:
             pass
-        dims = {}
-        for opt in ("width", "height", "length"):
-            try:
-                v = widget.cget(opt)
-                if v not in ("", None):
-                    dims[opt] = int(v)
-            except Exception:
-                pass
-        tracked.append([widget, pack, base_font, dims])
+        tracked.append([widget, base_font])
 
     def _register(widget):
         track(widget)
