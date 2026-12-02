@@ -668,6 +668,43 @@ def test_dj_chat_falls_back_when_ollama_offline():
     assert reply.startswith("You got it")
 
 
+def test_dj_chat_sends_library_context_to_ollama():
+    orig_urlopen = station.urllib.request.urlopen
+    captured = {}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b'{"message": {"content": "Got it."}}'
+
+    def fake_open(req, *a, **k):
+        captured["body"] = req.data.decode() if hasattr(req, "data") else ""
+        return _Resp()
+
+    station.urllib.request.urlopen = fake_open
+    try:
+        station.dj_chat(
+            "what should I download?",
+            "Bryce FM",
+            "llama3.2",
+            tracks=[
+                {"name": "a.mp3", "artist": "Miles Davis", "genre": "Jazz"},
+                {"name": "b.mp3", "artist": "The Offspring", "genre": "Punk"},
+                {"name": "c.mp3", "artist": "Rancid", "genre": "Punk"},
+            ],
+            learning={},
+        )
+    finally:
+        station.urllib.request.urlopen = orig_urlopen
+    assert "Punk-heavy" in captured["body"]
+    assert "Miles Davis" in captured["body"]
+
+
 def test_genre_order_weights_by_learning():
     home = Path(tempfile.mkdtemp()) / "learn_home"
     home.mkdir()
@@ -1056,6 +1093,7 @@ if __name__ == "__main__":
     test_current_track_anchored_to_stream_open_not_play_call()
     test_record_feedback_counts_plays_skips_and_skips_streak()
     test_genre_order_weights_by_learning()
+    test_dj_chat_sends_library_context_to_ollama()
     test_library_summary_counts_genres_and_artists()
     test_suggest_downloads_asks_llm_for_recommendations()
     test_canned_suggestions_thin_present_genre_before_well_represented()

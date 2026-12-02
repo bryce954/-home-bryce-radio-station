@@ -856,14 +856,33 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=N
                                news_bit=news_bit, track_line=track_line)
 
 
-def dj_chat(listener_text, station, model):
+def dj_chat(listener_text, station, model, tracks=None, learning=None):
     """Ask the local ollama LLM for a short DJ confirmation to a listener's
     message/request. Returns a short spoken-sounding reply, or a canned one
     when ollama is offline. Nothing leaves the machine."""
     now = datetime.datetime.now().strftime("%I:%M %p")
+    tracks = tracks or []
+    learning = learning or {}
+    streak = int(learning.get("skip_streak", 0))
+    streak_bit = f" The listener has skipped {streak} tracks in a row." if streak >= 3 else ""
+    library_bit = ""
+    if tracks:
+        genres = {}
+        artists = {}
+        for t in tracks:
+            g = t.get("genre") or "unknown"
+            genres[g] = genres.get(g, 0) + 1
+            a = t.get("artist") or "unknown artist"
+            artists[a] = artists.get(a, 0) + 1
+        top_g = max(genres, key=genres.get) if genres else "unknown"
+        thin = sorted(artists, key=artists.get)[:2]
+        library_bit = (
+            f" Your library is {top_g}-heavy ({genres[top_g]} of {len(tracks)} tracks); "
+            f"thin artists include {', '.join(thin)}."
+        )
     prompt = (
         f"You are a friendly radio DJ on {station}. It's {now}. "
-        f"A listener just said: \"{listener_text}\". "
+        f"A listener just said: \"{listener_text}\".{library_bit}{streak_bit} "
         f"Reply in ONE short, punchy, conversational sentence as a DJ on the air "
         f"would. "
         f"If they asked for a song or artist to hear next, confirm you'll play it. "
@@ -1950,8 +1969,11 @@ def suggest_downloads(tracks, learning, limit=6):
         f"- Play/skip feedback per artist: {learning.get('artists', {})}\n"
         f"- Genres missing entirely: {summary['missing']}\n"
         f"- Thin genres (1 track): {summary['thin']}\n"
-        f"Recommend up to {limit} specific albums or artists to download, with "
-        "a short reason for each grounded in the profile above. "
+        f"Recommend up to {limit} specific albums or artists to download. "
+        "Priority: first fill genres missing entirely, then thin genres (1 track), "
+        "then genres the listener skips most. Do NOT suggest genres that already "
+        "dominate the library. Name concrete genres/artists/styles (e.g. 'Add some "
+        "90s punk rock', 'Try more classic blues'). "
         "Return ONLY JSON: "
         '[{"artist": "...", "album": "...", "genre": "...", "year": ..., "reason": "..."}].\n'
         "Year is the release year (or null if unknown). Keep reasons short — "
@@ -2296,6 +2318,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         tracks = []
     print(f"launch_gui: scanned {len(tracks)} tracks", flush=True)
     track_lookup = {t["name"]: t for t in tracks}
+    try:
+        learning = load_learning()
+    except Exception:
+        learning = {}
 
     info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
 
@@ -2379,7 +2405,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         # back that the request is being handled.
         def _reply():
             try:
-                reply = dj_chat(text, station, model)
+                reply = dj_chat(text, station, model, tracks=tracks, learning=learning)
             except Exception as e:
                 print(f"chat reply error: {e}", flush=True)
                 reply = f"You got it — I'll get that on the air next on {station}."

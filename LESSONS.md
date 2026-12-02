@@ -52,3 +52,8 @@
 - [Shell] Do not add files across different git repositories in one `git add` — each repo has its own root; instead `cd` into the correct repo before staging files there, or commit per repo separately.
 - [LLM Prompt] Do not leave a local-LLM DJ prompt that only asks the listener what they want — when the listener asks for a recommendation, the DJ must actually suggest a genre/artist/style instead of reflecting the question back; strengthen the prompt to name a concrete example.
 - [Python] Do not split an f-string across lines with an unmatched quote boundary — a broken f-string segment causes a SyntaxError; instead close each f-string segment properly before starting the next one.
+- [Test] Do not create subfolders inside a `tempfile.TemporaryDirectory` without removing them first; instead, clean up nested content before the context manager exits or teardown raises "Directory not empty".
+- [UI] Do not append download-suggestion text to the DJ prompt shown in the GUI/CLI after the user asked for the browser window gone; instead, keep suggestions only in the console output and `~/.radio_crate_report.txt`.
+- [Test] Do not leave tests for a function the user asked removed; instead, delete the function, its call sites, and its tests together so nothing references deleted code.
+- [UI] Do not keep a \"Streaming to VLC:\" indicator the user asked to remove; instead, delete the label, its StringVar, and the poll-loop updates that mirror the current track to it.
+- [Test] Do not assert a specific artist appears in a thin/top-N slice when artist counts tie — stable sort preserves insertion order; instead, control the input order or assert on a slice property (e.g. the dominant genre label) that does not depend on tie order.
