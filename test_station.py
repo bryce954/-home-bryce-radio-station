@@ -4,6 +4,7 @@
 import datetime
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -1175,3 +1176,28 @@ def test_check_startup_deps_returns_lists():
     fatal, warnings = station.check_startup_deps()
     assert isinstance(fatal, list)
     assert isinstance(warnings, list)
+
+
+def test_check_startup_deps_all_present_has_no_fatal():
+    # In this environment ollama, Piper, and sounddevice are all present, so
+    # there must be no fatal deps blocking startup.
+    fatal, warnings = station.check_startup_deps()
+    assert fatal == [], fatal
+
+
+def test_check_startup_deps_ffmpeg_missing_is_warning_not_fatal():
+    # ffmpeg is optional (streaming only), so its absence must be a warning,
+    # never a reason to block the GUI.
+    orig_which = shutil.which
+
+    def fake_which(cmd):
+        return None if cmd == "ffmpeg" else orig_which(cmd)
+
+    import shutil as _shutil
+    _shutil.which = fake_which
+    try:
+        fatal, warnings = station.check_startup_deps()
+    finally:
+        _shutil.which = orig_which
+    assert fatal == [], fatal
+    assert any("ffmpeg" in w for w in warnings), warnings

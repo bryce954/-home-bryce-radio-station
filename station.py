@@ -3294,6 +3294,14 @@ def main():
                        stream_bitrate=args.stream_bitrate, icecast=args.icecast)
             return
 
+        # CLI mode: validate runtime dependencies before starting so the user
+        # gets a clear error instead of a silent station that can't speak.
+        fatal, warnings = check_startup_deps()
+        if fatal:
+            sys.exit("missing dependencies:\n• " + "\n• ".join(fatal))
+        if warnings:
+            print("warning: " + " | ".join(warnings), file=sys.stderr, flush=True)
+
         print(f"Station {args.station} on air — {music_dir}")
         run_station(music_dir, args.station, args.model, args.city, args.news,
                     args.hours, args.device, news_enabled=news_enabled,
