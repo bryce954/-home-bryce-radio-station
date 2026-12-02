@@ -2713,18 +2713,6 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     wrap_labels.append(prompt_lbl)
     font_widgets.append((prompt_lbl, ("Helvetica", 9, "bold")))
 
-    # Stream indicator — VLC hears the same audio as your local speakers
-    # (named stream_track_var so it doesn't collide with the stream_var
-    #  BooleanVar bound to the "Stream to internet" checkbox above)
-    stream_track_var = tk.StringVar(value="—")
-    ttk.Label(content, text="Streaming to VLC:", font=("Helvetica", 9),
-              foreground=_SUBTEXT, background=_BG).pack()
-    stream_track_lbl = ttk.Label(content, textvariable=stream_track_var, font=("Helvetica", 12, "bold"),
-              foreground=_ACCENT, background=_BG, wraplength=460,
-              justify="center")
-    stream_track_lbl.pack(pady=(0, 6))
-    wrap_labels.append(stream_track_lbl)
-    font_widgets.append((stream_track_lbl, ("Helvetica", 12, "bold")))
 
     ttk.Label(content, text="Up next:", font=("Helvetica", 10),
               foreground=_SUBTEXT, background=_BG).pack()
@@ -2913,12 +2901,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if state["playing"] and current_track:
             t = track_lookup.get(current_track, {})
             track_var.set(current_track)
-            stream_track_var.set(current_track)  # VLC hears the same audio
             info_var.set(_info(t) or "—")
             next_track_var.set(next_track_holder[0] or "—")
         else:
             track_var.set("—")
-            stream_track_var.set("—")
             info_var.set("")
             next_track_var.set("—")
         # Level meter: show the mixer's output peak (0..1) so you can see audio flowing
