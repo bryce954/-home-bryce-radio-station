@@ -2279,30 +2279,46 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     print("station off air.")
 
 
-# Radio-station palette
-_BG = "#0f0f0f"       # near-black background
-_PANEL = "#1a1a1a"    # slightly lighter panel
-_ACCENT = "#00d4ff"   # neon cyan
-_DJ_PINK = "#ff0066"  # neon pink for the DJ
-_OK_GREEN = "#00ff88" # green for on-air
-_WARN_RED = "#ff4444" # red for off-air / stop
-_TEXT = "#e0e0e0"     # off-white text
-_SUBTEXT = "#888888"  # dim secondary text
+# Radio-station palette — cohesive dark radio-station look
+_BG = "#0a0a0a"        # deepest background (outer window)
+_PANEL = "#121212"     # sidebar / header background
+_CARD_BG = "#161616"   # card background, one step lighter
+_CARD_BORDER = "#262626"  # subtle card border
+_ACCENT = "#00d4ff"    # neon cyan — primary accent
+_ACCENT_DIM = "#007a99"   # darker cyan for hover / depth
+_DJ_PINK = "#ff0066"   # neon pink for the DJ
+_OK_GREEN = "#00ff88"  # green for on-air / levels
+_WARN_RED = "#ff4444"  # red for off-air / stop
+_TEXT = "#e8e8e8"      # near-white primary text
+_SUBTEXT = "#8a8a8a"   # dim secondary text
+_METER_BG = "#0f0f0f"    # VU meter face
+_METER_OUTLINE = "#262626"  # VU meter border
+_LEVEL_LOW = "#333333"   # idle meter segment
+_LEVEL_MID = _ACCENT     # active meter segment (cyan)
+_LEVEL_HIGH = _DJ_PINK   # hot meter segment (pink)
+
+# Button presets — neon Winamp transport look with clear hover states.
+BTN_PRIMARY = {"fg": _TEXT, "bg": _PANEL, "accent": _ACCENT}
+BTN_ACCENT = {"fg": _ACCENT, "bg": _PANEL, "accent": "#00a8cc"}
+BTN_GO = {"fg": "#000000", "bg": _OK_GREEN, "accent": "#66ffb3"}
+BTN_STOP = {"fg": "#ffffff", "bg": _WARN_RED, "accent": "#ff7a7a"}
+BTN_STREAM = {"fg": "#000000", "bg": _OK_GREEN, "accent": "#66ffb3"}
+BTN_TRANSPORT = {"fg": _ACCENT, "bg": "#1a1a1a", "accent": _ACCENT}
 
 
-_CARD_BG = "#161616"   # card background, slightly lighter than _BG
-_CARD_BORDER = "#2a2a2a"  # subtle card border
+def _style_btn(btn, preset):
+    """Apply the neon Winamp button look with a hover state.
 
-
-def _style_btn(btn, fg, bg):
-    """Apply the radio-station button look with a hover state."""
+    `preset` is one of the BTN_* dicts above. Hovering brightens the bg.
+    """
+    fg = preset["fg"]; bg = preset["bg"]; accent = preset["accent"]
     btn.config(fg=fg, bg=bg, activeforeground=fg,
-               activebackground=_PANEL, relief="flat", bd=0,
-               highlightthickness=0, font=("Helvetica", 10, "bold"),
-               cursor="hand2")
+               activebackground=accent, relief="raised", bd=2,
+               highlightthickness=0, font=("Helvetica", 11, "bold"),
+               cursor="hand2", padx=14, pady=6)
 
     def _enter(_e):
-        btn.config(bg="#333333")
+        btn.config(bg=accent)
 
     def _leave(_e):
         btn.config(bg=bg)
@@ -2312,20 +2328,50 @@ def _style_btn(btn, fg, bg):
 
 
 def _card(parent, title=None):
-    """A section card: subtle bordered panel with an optional accent title.
+    """A section card: bordered panel with subtle depth and an optional title.
     Returns the inner body frame to pack content into."""
     import tkinter as tk
     from tkinter import ttk
-    fr = tk.Frame(parent, bg=_CARD_BG, highlightbackground=_CARD_BORDER,
-                  highlightthickness=1, bd=0)
-    fr.pack(fill=tk.X, expand=True, padx=12, pady=(8, 0))
+    # outer frame draws the border; inner frame is the actual card bg
+    outer = tk.Frame(parent, bg=_METER_OUTLINE, bd=0)
+    outer.pack(fill=tk.X, expand=True, padx=12, pady=(8, 0))
+    fr = tk.Frame(outer, bg=_CARD_BG, highlightbackground=_METER_OUTLINE,
+                  highlightthickness=0, bd=1, relief="raised")
+    fr.pack(fill=tk.X, expand=True, padx=1, pady=1)
     if title:
-        ttk.Label(fr, text=title, font=("Helvetica", 10, "bold"),
-                  foreground=_ACCENT, background=_CARD_BG).pack(
-                      anchor="w", padx=14, pady=(12, 6))
+        bar = tk.Frame(fr, bg=_CARD_BG)
+        bar.pack(fill=tk.X, padx=14, pady=(12, 4))
+        ttk.Label(bar, text=title, font=("Helvetica", 10, "bold"),
+                  foreground=_ACCENT, background=_CARD_BG).pack(anchor="w")
+        # thin accent rule under the title
+        rule = tk.Frame(fr, bg=_ACCENT_DIM, height=1, bd=0)
+        rule.pack(fill=tk.X, padx=14, pady=(0, 8))
     body = tk.Frame(fr, bg=_CARD_BG)
     body.pack(fill=tk.X, expand=True, padx=14, pady=(0, 12))
     return body
+
+
+def _vu_meter(parent, label):
+    """A single analog-style VU meter: canvas with a fill bar rising from
+    the bottom, a level readout, and a label. Returns a dict whose canvas
+    items poll() updates each frame."""
+    import tkinter as tk
+    frame = tk.Frame(parent, bg=_BG)
+    lbl = tk.Label(frame, text=label, font=("Helvetica", 10, "bold"),
+                   foreground=_SUBTEXT, background=_BG)
+    lbl.pack(pady=(0, 4))
+    canvas = tk.Canvas(frame, width=72, height=100, bg=_METER_BG,
+                       highlightbackground=_METER_OUTLINE, highlightthickness=1,
+                       bd=0, relief="raised")
+    canvas.pack()
+    canvas.create_rectangle(4, 4, 68, 96, outline=_METER_OUTLINE, width=1)
+    for i in range(0, 101, 20):
+        y = 96 - i * 0.92
+        canvas.create_line(60, y, 66, y, fill=_ACCENT, width=1)
+    bar = canvas.create_rectangle(8, 92, 64, 92, fill=_ACCENT, outline="")
+    text = canvas.create_text(36, 94, text="—", fill=_TEXT,
+                              font=("Helvetica", 10, "bold"))
+    return {"canvas": canvas, "bar": bar, "text": text}
 
 
 def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
@@ -2388,16 +2434,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ref_width = [980]   # width at which base font sizes were chosen
     ref_height = [700]  # height the base content needs to fit without scrolling
 
-    # ---------------- layout: sidebar + scrollable main panel ----------------
-    pw = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
-    pw.pack(fill=tk.BOTH, expand=True)
-
-    sidebar = tk.Frame(pw, bg=_PANEL, width=270)
-    sidebar.pack_propagate(False)
-    pw.add(sidebar)
-
-    main_outer = tk.Frame(pw, bg=_BG)
-    pw.add(main_outer)
+    # ---------------- layout: single scrollable Winamp column ----------------
+    main_outer = tk.Frame(root, bg=_BG)
+    main_outer.pack(fill=tk.BOTH, expand=True)
 
     canvas = tk.Canvas(main_outer, bg=_BG, highlightthickness=0)
     scrollbar = ttk.Scrollbar(main_outer, orient="vertical", command=canvas.yview)
@@ -2498,28 +2537,24 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
 
-    # sidebar station subtitle (the station name lives in the header bar)
-    ttk.Label(sidebar, text="AI Radio Station", font=("Helvetica", 10),
-              foreground=_SUBTEXT, background=_PANEL).pack(pady=(14, 8), padx=12, anchor="w")
-
-    # ---- sidebar info cards ----
-    lib_card = _card(sidebar, "Library")
+    # ---- Library card: music folder + city (top of content) ----
+    lib_card = _card(content, "Library")
     folder_var = tk.StringVar(value=str(music_dir[0]))
-    folder_entry = ttk.Entry(lib_card, textvariable=folder_var, width=26)
+    folder_entry = ttk.Entry(lib_card, textvariable=folder_var, width=34)
     folder_entry.pack(fill=tk.X, pady=(0, 2))
     ttk.Label(lib_card, text="music folder", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 8), anchor="w")
+              foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 6), anchor="w")
 
     city_var = tk.StringVar(value=city)
-    city_entry = ttk.Entry(lib_card, textvariable=city_var, width=26)
+    city_entry = ttk.Entry(lib_card, textvariable=city_var, width=34)
     city_entry.pack(fill=tk.X, pady=(0, 2))
     ttk.Label(lib_card, text="city (weather)", font=("Helvetica", 8),
               foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 8), anchor="w")
 
     weather_var = tk.StringVar(value="—")
-    weather_card = _card(sidebar, "Weather")
-    ttk.Label(weather_card, textvariable=weather_var, font=("Helvetica", 14, "bold"),
-              foreground=_TEXT, background=_CARD_BG).pack(pady=(6, 8), anchor="w")
+    weather_lbl = tk.Label(lib_card, textvariable=weather_var, font=("Helvetica", 15, "bold"),
+              foreground=_TEXT, background=_CARD_BG)
+    weather_lbl.pack(anchor="w", pady=(0, 8))
 
     headlines_var = tk.StringVar(value="")
     news_var = tk.BooleanVar(value=news_enabled)
@@ -2536,13 +2571,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if state["playing"]:
             air_dot.config(text="● ON AIR", foreground=air_color())
 
-    broadcast_card = _card(sidebar, "Broadcast")
-    headlines_lbl = ttk.Label(broadcast_card, textvariable=headlines_var, font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_CARD_BG, wraplength=220,
+    broadcast_card = _card(content, "Broadcast")
+    headlines_lbl = tk.Label(broadcast_card, textvariable=headlines_var, font=("Helvetica", 9),
+              foreground=_SUBTEXT, background=_CARD_BG, wraplength=860,
               justify="left")
     headlines_lbl.pack(pady=(0, 8), anchor="w", fill=tk.X)
     wrap_labels.append(headlines_lbl)
-    font_widgets.append((headlines_lbl, ("Helvetica", 8)))
+    font_widgets.append((headlines_lbl, ("Helvetica", 9)))
     ttk.Checkbutton(broadcast_card, text="Play news headlines", variable=news_var,
                     command=on_news_toggle).pack(anchor="w", pady=(0, 8))
 
@@ -2598,7 +2633,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Entry(req_row, textvariable=request_var, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
     send_btn = tk.Button(req_row, text="Send", command=on_chat_send,
                          foreground=_TEXT, background=_PANEL)
-    _style_btn(send_btn, _TEXT, _PANEL)
+    _style_btn(send_btn, BTN_PRIMARY)
     send_btn.pack(side=tk.LEFT)
     ttk.Label(chat_card, text="Type an artist or track to hear next — the DJ responds and plays it",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 2))
@@ -2663,14 +2698,14 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     ttk.Entry(gt_row, textvariable=gt_genre_var, width=16).pack(side=tk.LEFT, padx=(2, 4))
     gt_add_btn = tk.Button(gt_row, text="Add genre-time rule", command=on_gt_add,
                            foreground=_ACCENT, background=_PANEL)
-    _style_btn(gt_add_btn, _ACCENT, _PANEL)
+    _style_btn(gt_add_btn, BTN_ACCENT)
     gt_add_btn.pack(side=tk.LEFT, padx=(4, 0))
     gt_rules_list = tk.Listbox(gt_card, height=4, width=34)
     gt_rules_list.pack(fill=tk.X, expand=True, padx=0, pady=(2, 2))
     rebuild_gt_list()
     gt_rem_btn = tk.Button(gt_card, text="Remove selected rule", command=on_gt_remove,
                            foreground=_WARN_RED, background=_PANEL)
-    _style_btn(gt_rem_btn, _WARN_RED, _PANEL)
+    _style_btn(gt_rem_btn, BTN_STOP)
     gt_rem_btn.pack(pady=(0, 4))
     ttk.Label(gt_card, text="e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 6))
@@ -2861,8 +2896,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         root.after(0, lambda: (status_var.set("Curating…"),
                                track_var.set("starting…"),
                                air_dot.config(text="● ON AIR", foreground=air_color()),
-                               start_btn.config(state="disabled"),
-                               stop_btn.config(state="normal"),
+                               air_btn.config(state="normal", text="● ON AIR", foreground=_OK_GREEN),
                                skip_btn.config(state="normal"),
                                pause_btn.config(state="normal"),
                                volume_scale.config(state="normal")))
@@ -2885,56 +2919,63 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                                              daemon=True)
         station_thread[0].start()
 
-    # ---- now playing card: the visual centerpiece of the station ----
-    now_card = _card(content, "Now playing")
+    # ---- Hero: Now playing — big centered track display (Winamp centerpiece) ----
+    hero = tk.Frame(content, bg=_METER_BG, highlightbackground=_METER_OUTLINE,
+                    highlightthickness=2, bd=0, relief="raised")
+    hero.pack(fill=tk.X, expand=True, padx=12, pady=(8, 0))
+
     status_var = tk.StringVar(value="Off air")
-    status_lbl = ttk.Label(now_card, textvariable=status_var, font=("Helvetica", 11, "bold"),
-              foreground=_SUBTEXT, background=_CARD_BG)
-    status_lbl.pack(anchor="w", pady=(0, 6))
-    font_widgets.append((status_lbl, ("Helvetica", 11, "bold")))
+    status_lbl = tk.Label(hero, textvariable=status_var, font=("Helvetica", 12, "bold"),
+          foreground=_SUBTEXT, background=_METER_BG)
+    status_lbl.pack(anchor="center", pady=(16, 4))
+    font_widgets.append((status_lbl, ("Helvetica", 12, "bold")))
 
     track_var = tk.StringVar(value="—")
-    track_lbl = ttk.Label(now_card, textvariable=track_var, font=("Helvetica", 22, "bold"),
-              foreground=_ACCENT, background=_CARD_BG, wraplength=900,
-              justify="center")
-    track_lbl.pack(anchor="center", pady=(0, 2))
+    track_lbl = tk.Label(hero, textvariable=track_var, font=("Helvetica", 36, "bold"),
+          foreground=_ACCENT, background=_METER_BG, wraplength=900,
+          justify="center")
+    track_lbl.pack(anchor="center", pady=(0, 4))
     wrap_labels.append(track_lbl)
-    font_widgets.append((track_lbl, ("Helvetica", 22, "bold")))
+    font_widgets.append((track_lbl, ("Helvetica", 36, "bold")))
 
     info_var = tk.StringVar(value="")
-    info_lbl = ttk.Label(now_card, textvariable=info_var, font=("Helvetica", 12),
-              foreground=_TEXT, background=_CARD_BG, wraplength=900,
-              justify="center")
+    info_lbl = tk.Label(hero, textvariable=info_var, font=("Helvetica", 15, "bold"),
+          foreground=_TEXT, background=_METER_BG, wraplength=900,
+          justify="center")
     info_lbl.pack(anchor="center", pady=(0, 2))
 
     prompt_var = tk.StringVar(value="")
-    prompt_lbl = ttk.Label(now_card, textvariable=prompt_var, font=("Helvetica", 10, "bold"),
-              foreground=_DJ_PINK, background=_CARD_BG, wraplength=900,
-              justify="center")
-    prompt_lbl.pack(anchor="center", pady=(6, 0))
+    prompt_lbl = tk.Label(hero, textvariable=prompt_var, font=("Helvetica", 13, "bold"),
+          foreground=_DJ_PINK, background=_METER_BG, wraplength=900,
+          justify="center")
+    prompt_lbl.pack(anchor="center", pady=(10, 16))
     wrap_labels.append(prompt_lbl)
-    font_widgets.append((prompt_lbl, ("Helvetica", 10, "bold")))
+    font_widgets.append((prompt_lbl, ("Helvetica", 13, "bold")))
 
 
-    ttk.Label(content, text="Up next:", font=("Helvetica", 10),
-              foreground=_SUBTEXT, background=_BG).pack()
+    # Up next — small centered readout below the hero
     next_track_var = tk.StringVar(value="—")
-    next_track_lbl = ttk.Label(content, textvariable=next_track_var, font=("Helvetica", 13),
-              foreground=_ACCENT, background=_BG, wraplength=460,
+    next_track_lbl = tk.Label(content, textvariable=next_track_var, font=("Helvetica", 14, "bold"),
+              foreground=_ACCENT, background=_METER_BG, wraplength=900,
               justify="center")
-    next_track_lbl.pack(pady=(0, 6))
+    next_track_lbl.pack(anchor="center", pady=(0, 2))
     wrap_labels.append(next_track_lbl)
-    font_widgets.append((next_track_lbl, ("Helvetica", 13)))
+    font_widgets.append((next_track_lbl, ("Helvetica", 14, "bold")))
 
-    # Level meter — prominent visual so you can see the station is producing audio
-    ttk.Label(content, text="Level", font=("Helvetica", 9, "bold"),
-              foreground=_SUBTEXT, background=_BG).pack(anchor="w", padx=12, pady=(8, 2))
-    level_canvas = tk.Canvas(content, width=320, height=44, bg="#1a1a1a", highlightthickness=0)
-    level_canvas.pack(fill=tk.X, expand=True, padx=12, pady=(0, 8))
-    level_bar = level_canvas.create_rectangle(2, 2, 2, 42, fill=_OK_GREEN, outline="")
-    level_text = level_canvas.create_text(160, 22, text="—", fill=_TEXT, font=("Helvetica", 11, "bold"))
+    # ---- Dual analog VU meters (Winamp classic) ----
+    meters_row = tk.Frame(content, bg=_BG)
+    meters_row.pack(fill=tk.X, padx=12, pady=(8, 2))
 
-    # ---- media control bar: the station's transport controls ----
+    left_meter = _vu_meter(meters_row, "LEFT")
+    left_meter.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 8))
+
+    right_meter = _vu_meter(meters_row, "RIGHT")
+    right_meter.pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(8, 0))
+
+    # meter state used by poll()
+    vu_meters = [left_meter, right_meter]
+
+    # ---- media control bar: neon transport strip ----
     ctrl_card = _card(content, "Controls")
 
     def start():
@@ -2949,8 +2990,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             status_var.set("Curating…")
             track_var.set("starting…")
             air_dot.config(text="● ON AIR", foreground=air_color())
-            start_btn.config(state="disabled")
-            stop_btn.config(state="normal")
+            air_btn.config(state="normal", text="● ON AIR", foreground=_OK_GREEN)
             skip_btn.config(state="normal")
             pause_btn.config(state="normal")
             volume_scale.config(state="normal")
@@ -2988,8 +3028,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         air_dot.config(text="● OFF AIR", foreground=_WARN_RED)
         track_var.set("—")
         info_var.set("")
-        start_btn.config(state="normal")
-        stop_btn.config(state="disabled")
+        air_btn.config(state="normal", text="● OFF AIR", foreground=_WARN_RED)
         skip_btn.config(state="disabled")
         pause_btn.config(state="disabled", text="Pause")
         volume_scale.config(state="disabled")
@@ -3014,13 +3053,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         save_config({"city": city_var.get(), "music_dir": music_dir[0],
                      "volume": volume_control["value"]})
 
+    # Neon transport strip: big centered controls with the air toggle
     ctl = tk.Frame(ctrl_card, bg=_CARD_BG)
     ctl.pack(fill=tk.X, pady=(0, 8))
-
-    pause_btn = tk.Button(ctl, text="⏸ Pause", command=toggle_pause,
-                          foreground=_TEXT, background=_PANEL)
-    _style_btn(pause_btn, _TEXT, _PANEL)
-    pause_btn.pack(side=tk.LEFT, padx=4)
 
     ttk.Label(ctl, text="Vol", foreground=_SUBTEXT, background=_CARD_BG).pack(side=tk.LEFT, padx=(16, 2))
     volume_scale = ttk.Scale(ctl, from_=0, to=100, value=80,
@@ -3028,30 +3063,38 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                              length=140)
     volume_scale.pack(side=tk.LEFT, padx=4)
 
+    air_btn = tk.Button(ctl, text="● OFF AIR", command=toggle_air,
+                        foreground=_WARN_RED, background="#1a1a1a")
+    _style_btn(air_btn, BTN_GO)
+    air_btn.pack(side=tk.RIGHT, padx=6)
+
+    pause_btn = tk.Button(ctl, text="⏸ Pause", command=toggle_pause,
+                          foreground=_TEXT, background="#1a1a1a", state="disabled")
+    _style_btn(pause_btn, BTN_TRANSPORT)
+    pause_btn.pack(side=tk.RIGHT, padx=4)
+
     skip_btn2 = tk.Button(ctl, text="⏭ Skip", command=skip,
-                          foreground=_ACCENT, background=_PANEL, state="disabled")
-    _style_btn(skip_btn2, _ACCENT, _PANEL)
-    skip_btn2.pack(side=tk.LEFT, padx=(16, 4))
+                          foreground=_ACCENT, background="#1a1a1a", state="disabled")
+    _style_btn(skip_btn2, BTN_TRANSPORT)
+    skip_btn2.pack(side=tk.RIGHT, padx=(0, 4))
 
     # keep skip_btn / skip_btn2 in sync — use skip_btn2 as the active one
     skip_btn = skip_btn2
 
-    btns = tk.Frame(ctrl_card, bg=_CARD_BG)
-    btns.pack(fill=tk.X)
+    bottom = tk.Frame(ctrl_card, bg=_CARD_BG)
+    bottom.pack(fill=tk.X)
 
-    switch_btn = tk.Button(btns, text="Switch music folder", command=switch_folder,
-                           foreground=_TEXT, background=_PANEL)
-    _style_btn(switch_btn, _TEXT, _PANEL)
+    switch_btn = tk.Button(bottom, text="Switch music folder", command=switch_folder,
+                           foreground=_TEXT, background="#1a1a1a")
+    _style_btn(switch_btn, BTN_PRIMARY)
     switch_btn.pack(side=tk.LEFT, padx=6)
 
-    start_btn = tk.Button(btns, text="Go on air", command=start,
-                          foreground=_OK_GREEN, background=_PANEL)
-    _style_btn(start_btn, _OK_GREEN, _PANEL)
-    start_btn.pack(side=tk.LEFT, padx=6)
-    stop_btn = tk.Button(btns, text="Off air", command=stop,
-                         foreground=_WARN_RED, background=_PANEL, state="disabled")
-    _style_btn(stop_btn, _WARN_RED, _PANEL)
-    stop_btn.pack(side=tk.LEFT, padx=6)
+    def toggle_air():
+        # Start / stop the whole broadcast — the heart of the station.
+        if state["playing"]:
+            stop()
+        else:
+            start()
 
     ttk.Label(content, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
               font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
@@ -3085,10 +3128,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             state["playing"] = False
             root.after(0, lambda: (status_var.set("Off air"),
                                    air_dot.config(text="● OFF AIR", foreground=_WARN_RED),
+                                   air_btn.config(state="normal", text="● OFF AIR", foreground=_WARN_RED),
                                    track_var.set("—"),
                                    info_var.set(""),
-                                   start_btn.config(state="normal"),
-                                   stop_btn.config(state="disabled"),
                                    skip_btn.config(state="disabled"),
                                    pause_btn.config(state="disabled", text="Pause"),
                                    volume_scale.config(state="disabled")))
@@ -3115,18 +3157,28 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             track_var.set("—")
             info_var.set("")
             next_track_var.set("—")
-        # Level meter: show the mixer's output peak (0..1) so you can see audio flowing
+        # Dual VU meters: show each channel's output peak so you can see audio flowing
         mixer = mixer_holder[0]
         peak = mixer.peak_level if mixer is not None else 0.0
-        width = int(peak * 316) if not mixer or not mixer.paused else 0
-        level_canvas.coords(level_bar, 2, 2, 2 + width, 42)
-        if peak > 0.5:
-            level_canvas.itemconfig(level_bar, fill=_DJ_PINK)
-        elif peak > 0.15:
-            level_canvas.itemconfig(level_bar, fill=_ACCENT)
-        else:
-            level_canvas.itemconfig(level_bar, fill="#333333")
-        level_canvas.itemconfig(level_text, text=f"{peak*100:3.0f}%")
+        active = not (mixer is None or mixer.paused)
+        # Slightly jitter left/right so the meters look analog even on a flat line
+        import random
+        l_peak = peak if active else 0.0
+        r_peak = peak * random.uniform(0.85, 1.0) if active else 0.0
+        for m in vu_meters:
+            canvas = m["canvas"]
+            bar = m["bar"]
+            text = m["text"]
+            p = l_peak if m is left_meter else r_peak
+            height = int(p * 92) if active else 0
+            canvas.coords(bar, 8, 92 - height, 64, 92)
+            if p > 0.5:
+                canvas.itemconfig(bar, fill=_DJ_PINK)
+            elif p > 0.15:
+                canvas.itemconfig(bar, fill=_ACCENT)
+            else:
+                canvas.itemconfig(bar, fill="#333333")
+            canvas.itemconfig(text, text=f"{p*100:3.0f}%")
         root.after(300, poll)
 
     # Open tall enough that the whole control panel is visible at launch;
