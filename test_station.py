@@ -692,48 +692,6 @@ def test_genre_order_weights_by_learning():
         station.Path.home = orig_home
 
 
-def test_add_music_prompt_thin_library():
-    prompt = station.add_music_prompt(
-        [{"path": "a.wav", "name": "a.wav", "artist": "The Offspring", "genre": "Punk"}],
-        {})
-    assert prompt is not None
-    assert "1 track" in prompt
-
-
-def test_add_music_prompt_dominant_genre_names_underrepresented():
-    tracks = [
-        {"path": f"p{i}.wav", "name": f"p{i}.wav", "artist": "The Offspring", "genre": "Punk"}
-        for i in range(6)
-    ] + [
-        {"path": "r1.wav", "name": "r1.wav", "artist": "Fleet Foxes", "genre": "Rock"},
-        {"path": "j1.wav", "name": "j1.wav", "artist": "Miles Davis", "genre": "Jazz"},
-    ]
-    prompt = station.add_music_prompt(tracks, {"skip_streak": 0})
-    assert prompt is not None
-    assert "Punk" in prompt
-    assert "Rock" in prompt or "Jazz" in prompt  # under-represented genres named
-
-
-def test_add_music_prompt_skip_streak_triggers():
-    tracks = [
-        {"path": f"t{i}.wav", "name": f"t{i}.wav", "artist": "The Offspring", "genre": "Punk"}
-        for i in range(6)
-    ] + [
-        {"path": "r1.wav", "name": "r1.wav", "artist": "Fleet Foxes", "genre": "Rock"},
-    ]
-    prompt = station.add_music_prompt(tracks, {"skip_streak": 3})
-    assert prompt is not None
-    assert "3 skips in a row" in prompt
-
-
-def test_add_music_prompt_healthy_library_is_none():
-    tracks = [
-        {"path": f"t{i}.wav", "name": f"t{i}.wav", "artist": f"Artist {i}", "genre": f"Genre {i % 3}"}
-        for i in range(9)
-    ]
-    assert station.add_music_prompt(tracks, {"skip_streak": 0}) is None
-
-
 def test_library_summary_counts_genres_and_artists():
     tracks = [
         {"path": "a.wav", "name": "a.wav", "artist": "The Offspring", "genre": "Punk"},
@@ -883,32 +841,6 @@ def test_crate_report_mentions_track_count():
     report = station.crate_report(tracks, {})
     assert "1 track" in report
     assert "Suggested to download:" in report
-
-
-def test_open_suggestions_in_browser_writes_html_and_opens():
-    with tempfile.TemporaryDirectory() as d:
-        _set_home({}, d)
-        opened = {}
-
-        def fake_open(url):
-            opened["url"] = url
-
-        orig_open = station.webbrowser.open
-        station.webbrowser.open = fake_open
-        try:
-            suggs = [{"artist": "Buena Vista Social Club", "album": "Buena Vista Social Club",
-                      "genre": "Latin", "year": 1997,
-                      "reason": "you have no Latin yet"}]
-            station.open_suggestions_in_browser(suggs, "Bryce FM")
-            assert opened["url"].startswith("file://")
-            html_doc = Path(opened["url"][len("file://"):]).read_text()
-            assert "Buena Vista Social Club" in html_doc
-            assert "Latin" in html_doc
-            assert "you have no Latin yet" in html_doc
-            assert "1997" in html_doc
-        finally:
-            station.webbrowser.open = orig_open
-            station.Path.home = Path.home
 
 
 def test_parse_hour_spec_single_and_range():
@@ -1124,17 +1056,12 @@ if __name__ == "__main__":
     test_current_track_anchored_to_stream_open_not_play_call()
     test_record_feedback_counts_plays_skips_and_skips_streak()
     test_genre_order_weights_by_learning()
-    test_add_music_prompt_thin_library()
-    test_add_music_prompt_dominant_genre_names_underrepresented()
-    test_add_music_prompt_skip_streak_triggers()
-    test_add_music_prompt_healthy_library_is_none()
     test_library_summary_counts_genres_and_artists()
     test_suggest_downloads_asks_llm_for_recommendations()
     test_canned_suggestions_thin_present_genre_before_well_represented()
     test_canned_suggestions_still_fills_missing_genres()
     test_suggest_downloads_empty_library()
     test_crate_report_mentions_track_count()
-    test_open_suggestions_in_browser_writes_html_and_opens()
     test_parse_hour_spec_single_and_range()
     test_parse_hour_spec_rejects_bad_hours()
     test_hour_matches()

@@ -1809,40 +1809,6 @@ def _genre_order(tracks, learning=None, genre_time=None, now=None, request=None)
     return order
 
 
-def add_music_prompt(tracks, learning):
-    """Suggest adding different music when the library is thin or repetitive:
-    few tracks, one dominant genre, or a run of skips. Names the
-    under-represented genres and thinnest artists. Returns None when all is well."""
-    n = len(tracks)
-    if n == 0:
-        return None
-    genre_counts = {}
-    artist_counts = {}
-    for t in tracks:
-        g = t.get("genre") or "unknown"
-        genre_counts[g] = genre_counts.get(g, 0) + 1
-        a = t.get("artist") or "unknown artist"
-        artist_counts[a] = artist_counts.get(a, 0) + 1
-    parts = []
-    if n <= 5:
-        parts.append(f"only {n} track{'s' if n != 1 else ''} in the library")
-    top_g, top_c = max(genre_counts.items(), key=lambda kv: kv[1])
-    if len(genre_counts) > 1 and top_c * 4 >= n * 3:  # one genre takes >= 75%
-        under = sorted([g for g in genre_counts if g != top_g],
-                       key=lambda g: -genre_counts[g])
-        parts.append(f"{top_c}/{n} tracks are {top_g}; under-represented: {', '.join(under[:3])}")
-    streak = int(learning.get("skip_streak", 0))
-    if streak >= 3:
-        parts.append(f"{streak} skips in a row")
-    if not parts:
-        return None
-    thin = [a for a, c in sorted(artist_counts.items(), key=lambda kv: kv[1])[:2]]
-    hint = ""
-    if thin:
-        hint = f" Try adding more {thin[0]}" + (f" and {thin[1]}" if len(thin) > 1 else "") + "."
-    return "Consider adding different music: " + "; ".join(parts) + ". " + hint
-
-
 # Offline catalog of well-known albums, keyed by genre, used to suggest
 # specific music to download when the crates are thin. Nothing leaves the
 # machine — these are just search terms the user can look up wherever they buy music.
@@ -2095,10 +2061,6 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     print(report)
     report_path = write_crate_report(tracks, learning, suggestions=suggs)
     print(f"Crate report saved to {report_path} (you can copy the suggestions from there)")
-    prompt = add_music_prompt(tracks, learning)
-    if prompt and on_prompt:
-        on_prompt(prompt)
-
     order = _genre_order(tracks, learning, genre_time=genre_time, now=now)
     ctx = {"weather": None, "headlines": []}
     ctx = {"weather": None, "headlines": []}
@@ -2171,11 +2133,6 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
                             track_lookup.get(skipped, {}).get("artist", ""))
             order_pos = (order_pos + 1) % len(order)  # skip: advance 1 track, wrap at end
             skip_event.clear()
-            streak = int(learning.get("skip_streak", 0))
-            if streak >= 3 and on_prompt:
-                prompt = add_music_prompt(tracks, learning)
-                if prompt:
-                    on_prompt(prompt)
         else:
             for name in remaining:
                 record_feedback(learning, name,
