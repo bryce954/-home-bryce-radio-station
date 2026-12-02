@@ -8,7 +8,9 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
+from urllib.error import URLError
 
 import numpy as np
 
@@ -1112,4 +1114,64 @@ if __name__ == "__main__":
     test_filename_meta_parses_artist_title()
     test_lookup_track_musicbrainz_overrides_hints()
     test_lookup_track_llm_fallback_parses_messy_name()
+    test_analyze_bounds_duration_to_beat_analyze_seconds()
+    test_check_startup_deps_missing_ollama_is_fatal()
+    test_check_startup_deps_returns_lists()
     print("all station.py tests passed")
+
+
+def test_analyze_bounds_duration_to_beat_analyze_seconds():
+    # analyze() must never load more than BEAT_ANALYZE_SECONDS of a file, so a
+    # long "Full Album" track can't spike RAM past the OOM killer.
+    captured = {}
+
+    class _Beat:
+        @staticmethod
+        def beat_track(y, sr):
+            return np.array([120.0]), np.array([0, 1, 2])
+
+    fake = types.SimpleNamespace()
+    fake.beat = _Beat()
+    fake.frames_to_time = lambda beats, sr: np.array([0.0, 0.5, 1.0])
+
+    def fake_load(path, sr=None, mono=True, offset=0.0, duration=None):
+        captured["duration"] = duration
+        captured["offset"] = offset
+        return np.zeros(int(sr * (duration or 1))), sr
+
+    fake.load = fake_load
+    prev = sys.modules.get("librosa")
+    sys.modules["librosa"] = fake
+    try:
+        station.analyze("/some/long/full-album.mp3")
+    finally:
+        if prev is None:
+            sys.modules.pop("librosa", None)
+        else:
+            sys.modules["librosa"] = prev
+    assert captured["duration"] == station.BEAT_ANALYZE_SECONDS
+    assert captured["offset"] == 0.0
+    assert captured["duration"] <= station.BEAT_ANALYZE_SECONDS
+
+
+def _fake_urlopen_that_raises(req, timeout=None):
+    raise URLError("ollama is not running")
+
+
+def test_check_startup_deps_missing_ollama_is_fatal():
+    # When ollama can't be reached, the DJ can't speak, so ollama must be a
+    # fatal (GUI-blocking) dependency, not a warning.
+    orig_urlopen = station.urllib.request.urlopen
+    station.urllib.request.urlopen = _fake_urlopen_that_raises
+    try:
+        fatal, warnings = station.check_startup_deps()
+    finally:
+        station.urllib.request.urlopen = orig_urlopen
+    fatal_text = "\n".join(fatal)
+    assert "ollama" in fatal_text.lower(), fatal_text
+
+
+def test_check_startup_deps_returns_lists():
+    fatal, warnings = station.check_startup_deps()
+    assert isinstance(fatal, list)
+    assert isinstance(warnings, list)

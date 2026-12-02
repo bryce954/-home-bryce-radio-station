@@ -58,6 +58,9 @@ DEFAULT_STATION = "Bryce FM"
 NORM_TARGET = 0.85   # peak level each song is normalized to
 WEATHER_REFRESH = 900  # seconds between weather/news background refreshes
 LOOKAHEAD = 6.0      # seconds before an event to load/voice it
+BEAT_ANALYZE_SECONDS = 120   # seconds of audio loaded for beat/tempo analysis;
+                             # bounds RAM so a long "Full Album" track can't spike
+                             # memory and trip the OOM killer.
 DEFAULT_CITY = "Portland"
 DEFAULT_NEWS = "http://feeds.bbci.co.uk/news/rss.xml"
 CONFIG_PATH = Path.home() / ".radio-station.json"  # saved city + music folder
@@ -129,13 +132,14 @@ NEWS_AT = (0, 30)      # minutes past the hour to read headlines
 STATION_ID_AT = (0,)   # minutes past the hour to run a station ID break
 
 # Canned DJ intros used when ollama is offline — rotated so the fallback
-# never repeats the same line twice in a row.
+# never repeats the same line twice in a row. Written to sound like a real
+# person on the air, not a robot.
 _CANNED_INTROS = [
-    "It's {now} on {station}. {weather_text}. {news_bit} Next up: {track_line}.",
-    "{now} on {station}. {weather_text} out there. {news_bit} Coming up next: {track_line}.",
-    "You're listening to {station}, it's {now}. {weather_text}. {news_bit} Here's {track_line}.",
-    "{station}, {now}. {weather_text}. {news_bit} Up next: {track_line}.",
-    "It's {now} and you're tuned to {station}. {weather_text}. {news_bit} Next: {track_line}.",
+    "It's {now} on {station}. {weather_text}. {news_bit} Coming up next, we've got {track_line}.",
+    "{now} on {station}. {weather_text} out there. {news_bit} Up next is {track_line}.",
+    "You're listening to {station}, it's {now}. {weather_text}. {news_bit} Here's {track_line} — stay with us.",
+    "{station}, {now}. {weather_text}. {news_bit} Next up on the air: {track_line}.",
+    "It's {now} and you're tuned to {station}. {weather_text}. {news_bit} We're playing {track_line} next.",
 ]
 _canned_idx = 0
 
@@ -265,7 +269,10 @@ def librosa_resample(audio, orig_sr):
 def analyze(path):
     import librosa
 
-    audio, _ = librosa.load(str(path), sr=SR, mono=True)
+    # Load only a bounded window so a long "Full Album" track doesn't load the
+    # whole file into RAM and spike memory past the OOM killer.
+    audio, _ = librosa.load(str(path), sr=SR, mono=True,
+                            offset=0.0, duration=BEAT_ANALYZE_SECONDS)
     tempo, beats = librosa.beat.beat_track(y=audio, sr=SR)
     tempo = float(np.atleast_1d(tempo)[0])
     return tempo, librosa.frames_to_time(beats, sr=SR), len(audio) / SR
@@ -394,9 +401,9 @@ def _ensure_beats(track):
     if track.get("beats"):
         return
     try:
-        tempo, beats, duration = analyze(track["path"])
+        tempo, beats, _duration = analyze(track["path"])
         track["tempo"] = float(tempo)
-        track["duration"] = float(duration)
+        track.setdefault("duration", float(_duration))
         beats_list = track.setdefault("beats", [])
         beats_list.clear()
         beats_list.extend(float(b) for b in beats)
@@ -736,6 +743,52 @@ def write_meta(path, meta):
         return False
 
 
+# Spoken-word forms for year suffixes, so Piper TTS says "nineteen ninety-two"
+# instead of "nineteen hundred and ninety-two" for a 4-digit year like 1992.
+_YEAR_SUFFIX = {
+    "00": "", "01": "oh one", "02": "oh two", "03": "oh three", "04": "oh four",
+    "05": "oh five", "06": "oh six", "07": "oh seven", "08": "oh eight", "09": "oh nine",
+    "10": "ten", "11": "eleven", "12": "twelve", "13": "thirteen", "14": "fourteen",
+    "15": "fifteen", "16": "sixteen", "17": "seventeen", "18": "eighteen", "19": "nineteen",
+    "20": "twenty", "21": "twenty-one", "22": "twenty-two", "23": "twenty-three",
+    "24": "twenty-four", "25": "twenty-five", "26": "twenty-six", "27": "twenty-seven",
+    "28": "twenty-eight", "29": "twenty-nine", "30": "thirty", "31": "thirty-one",
+    "32": "thirty-two", "33": "thirty-three", "34": "thirty-four", "35": "thirty-five",
+    "36": "thirty-six", "37": "thirty-seven", "38": "thirty-eight", "39": "thirty-nine",
+    "40": "forty", "41": "forty-one", "42": "forty-two", "43": "forty-three",
+    "44": "forty-four", "45": "forty-five", "46": "forty-six", "47": "forty-seven",
+    "48": "forty-eight", "49": "forty-nine", "50": "fifty", "51": "fifty-one",
+    "52": "fifty-two", "53": "fifty-three", "54": "fifty-four", "55": "fifty-five",
+    "56": "fifty-six", "57": "fifty-seven", "58": "fifty-eight", "59": "fifty-nine",
+    "60": "sixty", "61": "sixty-one", "62": "sixty-two", "63": "sixty-three",
+    "64": "sixty-four", "65": "sixty-five", "66": "sixty-six", "67": "sixty-seven",
+    "68": "sixty-eight", "69": "sixty-nine", "70": "seventy", "71": "seventy-one",
+    "72": "seventy-two", "73": "seventy-three", "74": "seventy-four", "75": "seventy-five",
+    "76": "seventy-six", "77": "seventy-seven", "78": "seventy-eight", "79": "seventy-nine",
+    "80": "eighty", "81": "eighty-one", "82": "eighty-two", "83": "eighty-three",
+    "84": "eighty-four", "85": "eighty-five", "86": "eighty-six", "87": "eighty-seven",
+    "88": "eighty-eight", "89": "eighty-nine", "90": "ninety", "91": "ninety-one",
+    "92": "ninety-two", "93": "ninety-three", "94": "ninety-four", "95": "ninety-five",
+    "96": "ninety-six", "97": "ninety-seven", "98": "ninety-eight", "99": "ninety-nine",
+}
+
+
+def _year_spoken(text):
+    """Convert 4-digit years (1900-2099) to spoken form so Piper TTS says
+    'nineteen ninety-two' instead of 'nineteen hundred and ninety-two'."""
+    import re
+
+    def repl(m):
+        y = m.group(0)
+        prefix = {"19": "nineteen", "20": "twenty"}.get(y[:2])
+        if not prefix:
+            return y
+        suffix = _YEAR_SUFFIX.get(y[2:], y[2:])
+        return f"{prefix} {suffix}".strip() if suffix else prefix
+
+    return re.sub(r"\b(19|20)\d{2}\b", repl, text)
+
+
 def _track_line(t):
     bits = [t["name"]]
     if t.get("artist"):
@@ -743,7 +796,7 @@ def _track_line(t):
     if t.get("album"):
         bits.append(f"from {t['album']}")
     if t.get("year"):
-        bits.append(f"({t['year']})")
+        bits.append(str(t["year"]))
     if t.get("genre"):
         bits.append(t["genre"])
     bits.append(f"{t['duration']:.0f}s, {t['tempo']:.0f} BPM")
@@ -826,13 +879,17 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=N
         memory_bit = (f"\nAvoid repeating phrases or themes from these recent intros: {mem}. "
                       f"Come up with fresh wording.")
     prompt = (
-        f"You are a radio DJ on {station}. It's {now}. "
-        f"Say one or two short, punchy spoken sentences to introduce the next song. "
+        f"You are a warm, conversational radio DJ on {station}. It's {now}. "
+        f"Say one or two short, spoken sentences to introduce the next song — sound like a real "
+        f"person on the air, not a newscast or a robot. Use contractions and casual, friendly "
+        f"phrasing (like 'coming up next' or 'you're gonna hear'). "
         f"Mention the weather ({weather_text}) and this news ({news_bit}) briefly and naturally, "
-        f"then tee up the song coming up ({track_line}), weaving its album, year and "
-        f"genre in naturally.{prev_bit}{memory_bit} "
-        f"Sound like a real DJ on the air — energetic, conversational, not a newscast. "
-        f"No bullet points, no quotes, no emojis, no stage directions.\n"
+        f"then tee up the song coming up ({track_line}), weaving its album, year and genre in "
+        f"naturally. Say the year in a natural spoken way — like 'from 1992', 'released in "
+        f"1992', 'that '92 classic', or 'a 1992 release' — never read it as raw digits. "
+        f"{prev_bit}{memory_bit} "
+        f"Keep it punchy and energetic. No bullet points, no quotes, no emojis, no stage "
+        f"directions.\n"
     )
     try:
         body = json.dumps({
@@ -881,17 +938,20 @@ def dj_chat(listener_text, station, model, tracks=None, learning=None):
             f"thin artists include {', '.join(thin)}."
         )
     prompt = (
-        f"You are a friendly radio DJ on {station}. It's {now}. "
+        f"You are a warm, conversational radio DJ on {station}. It's {now}. "
         f"A listener just said: \"{listener_text}\".{library_bit}{streak_bit} "
-        f"Reply in ONE short, punchy, conversational sentence as a DJ on the air "
-        f"would. "
+        f"Chat back naturally like a real DJ on the air would — answer their "
+        f"question, talk about the music, and sound like a person, not a robot. "
+        f"If they asked what you can do, tell them honestly: play music, take "
+        f"requests, give download recommendations, chat about the weather or news. "
         f"If they asked for a song or artist to hear next, confirm you'll play it. "
-        f"If they asked for a recommendation or what music to download or add to "
-        f"the crate, you MUST give them a concrete suggestion — name a specific "
-        f"genre, artist, or style to get (e.g. 'Try some 90s punk rock' or 'Add "
-        f"some classic blues'). Do NOT ask them what they want — you are the one "
-        f"recommending. "
-        f"Otherwise just chat back naturally. "
+        f"If they ask for a recommendation or what music to download or add to the "
+        f"crate, you MUST give them a concrete suggestion — name a specific genre, "
+        f"artist, or style to get (e.g. 'Try some 90s punk rock' or 'Add some "
+        f"classic blues'). Never ask them what they want; you are the one "
+        f"recommending. Never reflect their question back at them. "
+        f"If a year comes up, say it naturally (like 'from 1992' or 'that '92 "
+        f"classic'), never as raw digits. "
         f"No bullet points, no quotes, no emojis, no stage directions, no "
         f"mentioning you're an AI.\n"
     )
@@ -955,7 +1015,7 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir,
         text = f"You're listening to {station}, your local AI radio station."
     event["intro_text"] = text if kind == "intro" else None
     out_path = voice_dir / f"voice-{id(event)}.wav"
-    v = voice(text, out_path)
+    v = voice(_year_spoken(text), out_path)
     if v is not None:
         event["audio"] = fade_edges(v)
     else:
@@ -1515,6 +1575,49 @@ def _output_device(override=None):
         if d["max_output_channels"] >= 2:
             return i
     return None
+
+
+def check_startup_deps():
+    """Validate runtime dependencies before the GUI opens.
+
+    Returns (fatal, warnings):
+      fatal   — missing deps that prevent the station from running at all;
+                the GUI must not open (call show_error with these).
+      warnings — missing optional deps; local playback still works but the
+                stream won't (e.g. ffmpeg).
+    """
+    fatal = []
+    warnings = []
+
+    # ffmpeg — only needed to encode/broadcast the stream; local play works
+    # without it, so it's a warning, not a blocker.
+    if shutil.which("ffmpeg") is None:
+        warnings.append("ffmpeg not found — install it to broadcast (e.g. `sudo apt install ffmpeg`); local playback still works")
+
+    # ollama — the DJ can't speak without it.
+    try:
+        req = urllib.request.Request("http://localhost:11434/api/tags",
+                                     headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            r.read(1)
+    except Exception:
+        fatal.append("ollama not reachable at http://localhost:11434 — start ollama so the DJ can speak")
+
+    # Piper model + config — TTS won't work without them.
+    if not Path(PIPER_MODEL).exists():
+        fatal.append(f"Piper model missing: {PIPER_MODEL}")
+    if not Path(PIPER_CFG).exists():
+        fatal.append(f"Piper config missing: {PIPER_CFG}")
+
+    # sounddevice output device — no audio output without one.
+    try:
+        devices = sd.query_devices()
+        if not any(d.get("max_output_channels", 0) > 0 for d in devices):
+            fatal.append("no sounddevice output device found")
+    except Exception:
+        fatal.append("sounddevice output device unavailable")
+
+    return fatal, warnings
 
 
 def _load_track(event):
@@ -2187,11 +2290,42 @@ _TEXT = "#e0e0e0"     # off-white text
 _SUBTEXT = "#888888"  # dim secondary text
 
 
+_CARD_BG = "#161616"   # card background, slightly lighter than _BG
+_CARD_BORDER = "#2a2a2a"  # subtle card border
+
+
 def _style_btn(btn, fg, bg):
-    """Apply the radio-station button look: colored text on a dark panel."""
+    """Apply the radio-station button look with a hover state."""
     btn.config(fg=fg, bg=bg, activeforeground=fg,
                activebackground=_PANEL, relief="flat", bd=0,
-               highlightthickness=0, font=("Helvetica", 10, "bold"))
+               highlightthickness=0, font=("Helvetica", 10, "bold"),
+               cursor="hand2")
+
+    def _enter(_e):
+        btn.config(bg="#333333")
+
+    def _leave(_e):
+        btn.config(bg=bg)
+
+    btn.bind("<Enter>", _enter)
+    btn.bind("<Leave>", _leave)
+
+
+def _card(parent, title=None):
+    """A section card: subtle bordered panel with an optional accent title.
+    Returns the inner body frame to pack content into."""
+    import tkinter as tk
+    from tkinter import ttk
+    fr = tk.Frame(parent, bg=_CARD_BG, highlightbackground=_CARD_BORDER,
+                  highlightthickness=1, bd=0)
+    fr.pack(fill=tk.X, expand=True, padx=12, pady=(8, 0))
+    if title:
+        ttk.Label(fr, text=title, font=("Helvetica", 10, "bold"),
+                  foreground=_ACCENT, background=_CARD_BG).pack(
+                      anchor="w", padx=14, pady=(12, 6))
+    body = tk.Frame(fr, bg=_CARD_BG)
+    body.pack(fill=tk.X, expand=True, padx=14, pady=(0, 12))
+    return body
 
 
 def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
@@ -2203,6 +2337,16 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     from tkinter import ttk, filedialog
 
     print(f"launch_gui: starting, music_dir={music_dir}, station={station}", flush=True)
+    # Validate runtime dependencies before opening the window so the user gets
+    # a clear dialog instead of a silent failure or a station that can't speak.
+    fatal, warnings = check_startup_deps()
+    if fatal:
+        show_error("Bryce FM — can't start",
+                   "Missing dependencies:\n• " + "\n• ".join(fatal))
+        return
+    stream_ok = not any("ffmpeg" in w for w in warnings)
+    if warnings:
+        print("launch_gui: " + " | ".join(warnings), flush=True)
     # prefer saved city / music folder over CLI defaults
     saved = load_config()
     if saved.get("music_dir"):
@@ -2223,10 +2367,33 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     root.configure(bg=_BG)
     wrap_labels = []  # labels whose wraplength tracks the window width
     font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
-    ref_width = [520]   # width at which base font sizes were chosen
-    ref_height = [900]  # height the base content needs to fit without scrolling
-    tracked = []        # [widget, base_font] — fonts shrink/grow with window
+    tracked = []        # [widget, base_font] — main-panel fonts shrink/grow with window
     last_size = [0, 0]
+    ref_width = [980]   # width at which base font sizes were chosen
+    ref_height = [700]  # height the base content needs to fit without scrolling
+
+    # ---------------- layout: sidebar + scrollable main panel ----------------
+    pw = ttk.PanedWindow(root, orient=tk.HORIZONTAL)
+    pw.pack(fill=tk.BOTH, expand=True)
+
+    sidebar = tk.Frame(pw, bg=_PANEL, width=270)
+    sidebar.pack_propagate(False)
+    pw.add(sidebar)
+
+    main_outer = tk.Frame(pw, bg=_BG)
+    pw.add(main_outer)
+
+    canvas = tk.Canvas(main_outer, bg=_BG, highlightthickness=0)
+    scrollbar = ttk.Scrollbar(main_outer, orient="vertical", command=canvas.yview)
+    content = tk.Frame(canvas, bg=_BG)
+    content.bind(
+        "<Configure>",
+        lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
+    )
+    content_win = canvas.create_window((0, 0), window=content, anchor="nw")
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
 
     def scale_content(_e=None):
         # Shrink fonts with the window so the whole UI still fits smaller,
@@ -2273,22 +2440,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         # scale_content() guards against redundant work via last_size
         scale_content()
 
-    # Scrollable container so the whole UI still fits when the window is made
-    # shorter than the content (nothing gets cut off at the bottom).
-    container = tk.Frame(root, bg=_BG)
-    container.pack(fill=tk.BOTH, expand=True)
-    canvas = tk.Canvas(container, bg=_BG, highlightthickness=0)
-    scrollbar = ttk.Scrollbar(container, orient="vertical", command=canvas.yview)
-    content = tk.Frame(canvas, bg=_BG)
-    content.bind(
-        "<Configure>",
-        lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
-    )
-    content_win = canvas.create_window((0, 0), window=content, anchor="nw")
-    canvas.configure(yscrollcommand=scrollbar.set)
     canvas.bind("<Configure>", on_canvas_config)
-    canvas.pack(side="left", fill="both", expand=True)
-    scrollbar.pack(side="right", fill="y")
 
     def _on_mousewheel(event):
         canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -2296,6 +2448,10 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     canvas.bind_all("<MouseWheel>", _on_mousewheel)
     canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
     canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+
+    def section(title):
+        # a labeled content section inside the scrollable main panel, rendered as a card
+        return _card(content, title)
 
     stop_event = threading.Event()
     skip_event = threading.Event()
@@ -2326,42 +2482,42 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
 
     info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
 
-    # station name
-    station_lbl = ttk.Label(content, text=station, font=("Helvetica", 24, "bold"),
-              foreground=_ACCENT, background=_BG)
-    station_lbl.pack(pady=(18, 2))
-    font_widgets.append((station_lbl, ("Helvetica", 24, "bold")))
-    ttk.Label(content, text="AI Radio Station", font=("Helvetica", 11),
-              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 10))
+    # station name (lives in the sidebar)
+    station_lbl = ttk.Label(sidebar, text=station, font=("Helvetica", 20, "bold"),
+              foreground=_ACCENT, background=_PANEL)
+    station_lbl.pack(pady=(18, 4), padx=12, anchor="w")
+    font_widgets.append((station_lbl, ("Helvetica", 20, "bold")))
+    ttk.Label(sidebar, text="AI Radio Station", font=("Helvetica", 10),
+              foreground=_SUBTEXT, background=_PANEL).pack(pady=(0, 2), padx=12, anchor="w")
 
     # on-air indicator light
-    air_dot = tk.Label(content, text="● OFF AIR", font=("Helvetica", 12, "bold"),
-                       foreground=_WARN_RED, background=_BG)
-    air_dot.pack(pady=(0, 14))
-    font_widgets.append((air_dot, ("Helvetica", 12, "bold")))
+    air_dot = tk.Label(sidebar, text="● OFF AIR", font=("Helvetica", 11, "bold"),
+                       foreground=_WARN_RED, background=_PANEL)
+    air_dot.pack(pady=(10, 6), padx=12, anchor="w")
+    font_widgets.append((air_dot, ("Helvetica", 11, "bold")))
 
-    # music folder
+    # ---- persistent station info (sidebar) ----
     folder_var = tk.StringVar(value=str(music_dir[0]))
-    folder_entry = ttk.Entry(content, textvariable=folder_var, width=50)
-    folder_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(content, text="music folder", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 4))
+    folder_entry = ttk.Entry(sidebar, textvariable=folder_var, width=34)
+    folder_entry.pack(fill=tk.X, padx=12, pady=(0, 2))
+    ttk.Label(sidebar, text="music folder", font=("Helvetica", 8),
+              foreground=_SUBTEXT, background=_PANEL).pack(pady=(0, 6), padx=12, anchor="w")
 
     city_var = tk.StringVar(value=city)
-    city_entry = ttk.Entry(content, textvariable=city_var, width=50)
-    city_entry.pack(fill=tk.X, expand=True, padx=12, pady=(0, 2))
-    ttk.Label(content, text="city (weather)", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
+    city_entry = ttk.Entry(sidebar, textvariable=city_var, width=34)
+    city_entry.pack(fill=tk.X, padx=12, pady=(0, 2))
+    ttk.Label(sidebar, text="city (weather)", font=("Helvetica", 8),
+              foreground=_SUBTEXT, background=_PANEL).pack(pady=(0, 2), padx=12, anchor="w")
     weather_var = tk.StringVar(value="—")
-    ttk.Label(content, textvariable=weather_var, font=("Helvetica", 10, "bold"),
-              foreground=_TEXT, background=_BG).pack(pady=(0, 2))
+    ttk.Label(sidebar, textvariable=weather_var, font=("Helvetica", 10, "bold"),
+              foreground=_TEXT, background=_PANEL).pack(pady=(0, 6), padx=12, anchor="w")
     headlines_var = tk.StringVar(value="")
-    headlines_lbl = ttk.Label(content, textvariable=headlines_var, font=("Helvetica", 9),
-              foreground=_SUBTEXT, background=_BG, wraplength=460,
-              justify="center")
-    headlines_lbl.pack(pady=(0, 2))
+    headlines_lbl = ttk.Label(sidebar, textvariable=headlines_var, font=("Helvetica", 8),
+              foreground=_SUBTEXT, background=_PANEL, wraplength=240,
+              justify="left")
+    headlines_lbl.pack(pady=(0, 8), padx=12, anchor="w", fill=tk.X)
     wrap_labels.append(headlines_lbl)
-    font_widgets.append((headlines_lbl, ("Helvetica", 9)))
+    font_widgets.append((headlines_lbl, ("Helvetica", 8)))
 
     news_var = tk.BooleanVar(value=news_enabled)
 
@@ -2377,8 +2533,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if state["playing"]:
             air_dot.config(text="● ON AIR", foreground=air_color())
 
-    ttk.Checkbutton(content, text="Play news headlines", variable=news_var,
-                    command=on_news_toggle).pack(pady=(0, 8))
+    ttk.Checkbutton(sidebar, text="Play news headlines", variable=news_var,
+                    command=on_news_toggle).pack(anchor="w", padx=12, pady=(0, 12))
 
     # ---- chat with the DJ: listener types a request/message, DJ responds ----
     last_request_var = tk.StringVar(value="Last request: —")
@@ -2633,6 +2789,12 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     stream_status_lbl.pack(pady=(0, 8))
     wrap_labels.append(stream_status_lbl)
 
+    if not stream_ok:
+        # ffmpeg is missing: streaming can't work, so disable the control and
+        # say why instead of failing with an opaque error when clicked.
+        stream_btn.config(state="disabled")
+        stream_status_var.set("Streaming unavailable — ffmpeg not installed")
+
     def show_weather(w):
         root.after(0, lambda: weather_var.set(w))
 
@@ -2714,31 +2876,35 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                                              daemon=True)
         station_thread[0].start()
 
+    # ---- now playing card: the visual centerpiece of the station ----
+    now_card = _card(content, "Now playing")
     status_var = tk.StringVar(value="Off air")
-    status_lbl = ttk.Label(content, textvariable=status_var, font=("Helvetica", 11, "bold"),
-              foreground=_SUBTEXT, background=_BG)
-    status_lbl.pack(pady=(0, 10))
+    status_lbl = ttk.Label(now_card, textvariable=status_var, font=("Helvetica", 11, "bold"),
+              foreground=_SUBTEXT, background=_CARD_BG)
+    status_lbl.pack(anchor="w", pady=(0, 6))
     font_widgets.append((status_lbl, ("Helvetica", 11, "bold")))
 
-    ttk.Label(content, text="Now playing:", font=("Helvetica", 10),
-              foreground=_SUBTEXT, background=_BG).pack()
     track_var = tk.StringVar(value="—")
-    track_lbl = ttk.Label(content, textvariable=track_var, font=("Helvetica", 16, "bold"),
-              foreground=_ACCENT, background=_BG, wraplength=460,
+    track_lbl = ttk.Label(now_card, textvariable=track_var, font=("Helvetica", 22, "bold"),
+              foreground=_ACCENT, background=_CARD_BG, wraplength=900,
               justify="center")
-    track_lbl.pack()
+    track_lbl.pack(anchor="center", pady=(0, 2))
     wrap_labels.append(track_lbl)
-    font_widgets.append((track_lbl, ("Helvetica", 16, "bold")))
-    ttk.Label(content, textvariable=info_var, font=("Helvetica", 10),
-              foreground=_TEXT, background=_BG).pack(pady=(0, 6))
+    font_widgets.append((track_lbl, ("Helvetica", 22, "bold")))
+
+    info_var = tk.StringVar(value="")
+    info_lbl = ttk.Label(now_card, textvariable=info_var, font=("Helvetica", 12),
+              foreground=_TEXT, background=_CARD_BG, wraplength=900,
+              justify="center")
+    info_lbl.pack(anchor="center", pady=(0, 2))
 
     prompt_var = tk.StringVar(value="")
-    prompt_lbl = ttk.Label(content, textvariable=prompt_var, font=("Helvetica", 9, "bold"),
-              foreground=_ACCENT, background=_BG, wraplength=460,
+    prompt_lbl = ttk.Label(now_card, textvariable=prompt_var, font=("Helvetica", 10, "bold"),
+              foreground=_DJ_PINK, background=_CARD_BG, wraplength=900,
               justify="center")
-    prompt_lbl.pack(pady=(0, 8))
+    prompt_lbl.pack(anchor="center", pady=(6, 0))
     wrap_labels.append(prompt_lbl)
-    font_widgets.append((prompt_lbl, ("Helvetica", 9, "bold")))
+    font_widgets.append((prompt_lbl, ("Helvetica", 10, "bold")))
 
 
     ttk.Label(content, text="Up next:", font=("Helvetica", 10),
@@ -2757,8 +2923,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     level_bar = level_canvas.create_rectangle(2, 2, 2, 26, fill=_OK_GREEN, outline="")
     level_text = level_canvas.create_text(160, 14, text="—", fill=_TEXT, font=("Helvetica", 10, "bold"))
 
-    ctl = tk.Frame(content, bg=_BG)
-    ctl.pack(pady=(0, 8))
+    # ---- media control bar: the station's transport controls ----
+    ctrl_card = _card(content, "Controls")
 
     def start():
         if state["playing"]:
@@ -2837,27 +3003,35 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         save_config({"city": city_var.get(), "music_dir": music_dir[0],
                      "volume": volume_control["value"]})
 
+    ctl = tk.Frame(ctrl_card, bg=_CARD_BG)
+    ctl.pack(fill=tk.X, pady=(0, 8))
+
     pause_btn = tk.Button(ctl, text="⏸ Pause", command=toggle_pause,
                           foreground=_TEXT, background=_PANEL)
     _style_btn(pause_btn, _TEXT, _PANEL)
     pause_btn.pack(side=tk.LEFT, padx=4)
 
-    ttk.Label(ctl, text="Vol", foreground=_SUBTEXT, background=_BG).pack(side=tk.LEFT, padx=(12, 2))
+    ttk.Label(ctl, text="Vol", foreground=_SUBTEXT, background=_CARD_BG).pack(side=tk.LEFT, padx=(16, 2))
     volume_scale = ttk.Scale(ctl, from_=0, to=100, value=80,
                              orient=tk.HORIZONTAL, command=on_volume,
-                             length=120)
+                             length=140)
     volume_scale.pack(side=tk.LEFT, padx=4)
 
-    btns = tk.Frame(content, bg=_BG)
-    btns.pack(pady=(0, 14))
+    skip_btn2 = tk.Button(ctl, text="⏭ Skip", command=skip,
+                          foreground=_ACCENT, background=_PANEL, state="disabled")
+    _style_btn(skip_btn2, _ACCENT, _PANEL)
+    skip_btn2.pack(side=tk.LEFT, padx=(16, 4))
+
+    # keep skip_btn / skip_btn2 in sync — use skip_btn2 as the active one
+    skip_btn = skip_btn2
+
+    btns = tk.Frame(ctrl_card, bg=_CARD_BG)
+    btns.pack(fill=tk.X)
 
     switch_btn = tk.Button(btns, text="Switch music folder", command=switch_folder,
                            foreground=_TEXT, background=_PANEL)
     _style_btn(switch_btn, _TEXT, _PANEL)
     switch_btn.pack(side=tk.LEFT, padx=6)
-
-    ttk.Label(content, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
-              font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
 
     start_btn = tk.Button(btns, text="Go on air", command=start,
                           foreground=_OK_GREEN, background=_PANEL)
@@ -2867,13 +3041,9 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                          foreground=_WARN_RED, background=_PANEL, state="disabled")
     _style_btn(stop_btn, _WARN_RED, _PANEL)
     stop_btn.pack(side=tk.LEFT, padx=6)
-    skip_btn2 = tk.Button(btns, text="Skip", command=skip,
-                          foreground=_ACCENT, background=_PANEL, state="disabled")
-    _style_btn(skip_btn2, _ACCENT, _PANEL)
-    skip_btn2.pack(side=tk.LEFT, padx=6)
 
-    # keep skip_btn / skip_btn2 in sync — use skip_btn2 as the active one
-    skip_btn = skip_btn2
+    ttk.Label(content, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
+              font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 6))
 
     def _run(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc, wk, ow, oh,
              stm, stm_host, stm_port, stm_mount, stm_pass, stm_bitrate, stm_icecast, stm_external, gt, wt):
@@ -2951,8 +3121,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     # Open tall enough that the whole control panel is visible at launch;
     # shrinking the window then scales fonts down, and the scrollbar lets
     # you reach anything that still overflows.
-    root.geometry("640x1000")
-    root.minsize(420, 600)
+    root.geometry("1150x800")
+    root.minsize(900, 600)
     root.bind("<Configure>", lambda _e: scale_content())
 
     # Register every widget under the scrollable container so resizing shrinks
@@ -2974,7 +3144,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         for child in widget.winfo_children():
             _register(child)
 
-    _register(container)
+    _register(main_outer)
 
     poll()
     root.mainloop()
