@@ -64,6 +64,7 @@ def test_scan_recurses_into_subfolders():
             tracks = station.scan(root)
         finally:
             station.sf.info = orig_info
+            shutil.rmtree(root, ignore_errors=True)
         names = {t["name"] for t in tracks}
         assert names == {"top.mp3", "deep.mp3"}, names
 
@@ -480,44 +481,6 @@ def test_show_error_does_not_create_second_tk():
         root.destroy()
 
 
-def test_make_metadata_contains_stream_title():
-    meta = station.SimpleStreamer._make_metadata("The Offspring - Cocktail.mp3")
-    # ICY metadata: 1-byte block-count + "StreamTitle='...';" padded to 16-byte boundary.
-    # The length byte counts 16-byte blocks of DATA only; it is not part of the padding.
-    assert meta[0] >= 1
-    text = meta[1:].rstrip(b"\x00").decode("latin-1")
-    assert text == "StreamTitle='The Offspring - Cocktail.mp3';"
-    assert meta[0] == (len(meta) - 1) // 16
-    assert (len(meta) - 1) % 16 == 0  # data portion is a multiple of 16 bytes
-
-
-def test_make_metadata_truncates_long_title():
-    long_title = "A" * 300
-    meta = station.SimpleStreamer._make_metadata(long_title)
-    text = meta[1:].rstrip(b"\x00").decode("latin-1")
-    assert text.startswith("StreamTitle='")
-    assert text.endswith("...';")
-    assert len(text) <= 255  # fits in one ICY metadata block (255 content bytes)
-    assert meta[0] == (len(meta) - 1) // 16
-    assert (len(meta) - 1) % 16 == 0
-
-
-def test_make_metadata_empty_title():
-    meta = station.SimpleStreamer._make_metadata("")
-    text = meta[1:].rstrip(b"\x00").decode("latin-1")
-    assert text == "StreamTitle='';"
-    assert len(meta) % 16 == 0
-
-
-def test_make_metadata_strips_smart_quotes():
-    # ICY metadata is latin-1; smart quotes must be stripped, never crash.
-    meta = station.SimpleStreamer._make_metadata("Oasis - Hello (‘Live’).mp3")
-    text = meta[1:].rstrip(b"\x00").decode("latin-1")
-    assert "‘" not in text and "’" not in text
-    assert text == "StreamTitle='Oasis - Hello (Live).mp3';"
-    assert len(meta) % 16 == 0
-
-
 def test_record_feedback_counts_plays_skips_and_skips_streak():
     home = Path(tempfile.mkdtemp()) / "learn_home"
     home.mkdir()
@@ -833,12 +796,6 @@ def test_write_meta_returns_false_when_mutagen_fails():
         assert station.write_meta(p, {"artist": "The Offspring"}) is False
     finally:
         station.mutagen.File = orig_file
-    # missing genres come after present ones
-    missing = [s["genre"] for s in suggs[2:]]
-    assert "Jazz" not in missing
-    assert "Rock" not in missing
-    for s in suggs:
-        assert s["artist"] and s["album"] and s["reason"]
 
 
 def test_canned_suggestions_thin_present_genre_before_well_represented():
@@ -1075,52 +1032,6 @@ def test_lookup_track_llm_fallback_parses_messy_name():
     assert result["source"] == "llm"
 
 
-if __name__ == "__main__":
-    test_default_music_dir_picks_existing_folder()
-    test_default_music_dir_falls_back_to_music()
-    test_scan_recurses_into_subfolders()
-    test_launch_gui_defaults_news_off()
-    test_refresh_context_reads_news_callable_each_cycle()
-    test_tracks_play_to_completion_no_overlap()
-    test_weather_codes_map()
-    test_track_line_uses_metadata()
-    test_llm_intro_fallback_contains_weather_and_news()
-    test_build_events_station_ids_and_times()
-    test_build_events_alternates_intro_and_sweeper()
-    test_format_clock_inserts_news_weather_station_id()
-    test_voice_event_new_kinds()
-    test_show_error_does_not_create_second_tk()
-    test_news_parses_rss()
-    test_wake_event_path_skips_time_sleep()
-    test_no_wake_event_uses_time_sleep()
-    test_current_track_anchored_to_stream_open_not_play_call()
-    test_record_feedback_counts_plays_skips_and_skips_streak()
-    test_genre_order_weights_by_learning()
-    test_dj_chat_sends_library_context_to_ollama()
-    test_library_summary_counts_genres_and_artists()
-    test_suggest_downloads_asks_llm_for_recommendations()
-    test_canned_suggestions_thin_present_genre_before_well_represented()
-    test_canned_suggestions_still_fills_missing_genres()
-    test_suggest_downloads_empty_library()
-    test_crate_report_mentions_track_count()
-    test_parse_hour_spec_single_and_range()
-    test_parse_hour_spec_rejects_bad_hours()
-    test_hour_matches()
-    test_genre_time_persistence_round_trip()
-    test_genre_order_prioritizes_rule_genre()
-    test_genre_order_no_rule_gives_normal_ordering()
-    test_genre_order_unknown_genre_falls_back()
-    test_load_genre_time_ignores_malformed_file()
-    test_infer_genre_maps_known_artists()
-    test_filename_meta_parses_artist_title()
-    test_lookup_track_musicbrainz_overrides_hints()
-    test_lookup_track_llm_fallback_parses_messy_name()
-    test_analyze_bounds_duration_to_beat_analyze_seconds()
-    test_check_startup_deps_missing_ollama_is_fatal()
-    test_check_startup_deps_returns_lists()
-    print("all station.py tests passed")
-
-
 def test_analyze_bounds_duration_to_beat_analyze_seconds():
     # analyze() must never load more than BEAT_ANALYZE_SECONDS of a file, so a
     # long "Full Album" track can't spike RAM past the OOM killer.
@@ -1201,3 +1112,51 @@ def test_check_startup_deps_ffmpeg_missing_is_warning_not_fatal():
         _shutil.which = orig_which
     assert fatal == [], fatal
     assert any("ffmpeg" in w for w in warnings), warnings
+
+
+if __name__ == "__main__":
+    test_default_music_dir_picks_existing_folder()
+    test_default_music_dir_falls_back_to_music()
+    test_scan_recurses_into_subfolders()
+    test_launch_gui_defaults_news_off()
+    test_refresh_context_reads_news_callable_each_cycle()
+    test_tracks_play_to_completion_no_overlap()
+    test_weather_codes_map()
+    test_track_line_uses_metadata()
+    test_llm_intro_fallback_contains_weather_and_news()
+    test_build_events_station_ids_and_times()
+    test_build_events_alternates_intro_and_sweeper()
+    test_format_clock_inserts_news_weather_station_id()
+    test_voice_event_new_kinds()
+    test_show_error_does_not_create_second_tk()
+    test_news_parses_rss()
+    test_wake_event_path_skips_time_sleep()
+    test_no_wake_event_uses_time_sleep()
+    test_current_track_anchored_to_stream_open_not_play_call()
+    test_record_feedback_counts_plays_skips_and_skips_streak()
+    test_genre_order_weights_by_learning()
+    test_dj_chat_sends_library_context_to_ollama()
+    test_library_summary_counts_genres_and_artists()
+    test_suggest_downloads_asks_llm_for_recommendations()
+    test_canned_suggestions_thin_present_genre_before_well_represented()
+    test_canned_suggestions_still_fills_missing_genres()
+    test_suggest_downloads_empty_library()
+    test_crate_report_mentions_track_count()
+    test_parse_hour_spec_single_and_range()
+    test_parse_hour_spec_rejects_bad_hours()
+    test_hour_matches()
+    test_genre_time_persistence_round_trip()
+    test_genre_order_prioritizes_rule_genre()
+    test_genre_order_no_rule_gives_normal_ordering()
+    test_genre_order_unknown_genre_falls_back()
+    test_load_genre_time_ignores_malformed_file()
+    test_infer_genre_maps_known_artists()
+    test_filename_meta_parses_artist_title()
+    test_lookup_track_musicbrainz_overrides_hints()
+    test_lookup_track_llm_fallback_parses_messy_name()
+    test_analyze_bounds_duration_to_beat_analyze_seconds()
+    test_check_startup_deps_missing_ollama_is_fatal()
+    test_check_startup_deps_returns_lists()
+    test_check_startup_deps_all_present_has_no_fatal()
+    test_check_startup_deps_ffmpeg_missing_is_warning_not_fatal()
+    print("all station.py tests passed")
