@@ -3097,8 +3097,23 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             print("stream failed: bitrate must be a number", flush=True)
             return
         try:
-            s = SimpleStreamer(port=port, bitrate=bitrate)
-            s.start()
+            if icecast_var.get():
+                # Icecast mode: needs a separate icecast2 server + config.
+                s = Streamer(host=stream_host_var.get() or "localhost",
+                             port=port,
+                             mount=stream_mount_var.get() or "/station",
+                             password=stream_pass_var.get() or "hackme",
+                             bitrate=bitrate)
+            else:
+                # Built-in HTTP streamer: no separate server, no config.
+                s = SimpleStreamer(port=port, bitrate=bitrate)
+            try:
+                s.start()
+            except RuntimeError as e:
+                stream_setup_instructions()
+                stream_status_var.set(f"stream failed: {e}")
+                print(f"stream start error: {e}", flush=True)
+                return
             gui_streamer[0] = s
             stream_btn.config(text="Stop stream", foreground=_WARN_RED)
             stream_status_var.set(f"Streaming: http://<this-computer>:{stream_port_var.get() or 8000}/")
