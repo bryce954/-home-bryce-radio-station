@@ -3082,9 +3082,22 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         # no config, no terminal. Listeners tune to the URL shown below.
         if gui_streamer[0] is not None:
             return
+        # Validate user-typed port/bitrate before touching ffmpeg so a bad
+        # entry shows a friendly error instead of a traceback.
         try:
-            s = SimpleStreamer(port=int(stream_port_var.get() or 8000),
-                               bitrate=int(stream_bitrate_var.get() or 128))
+            port = int(stream_port_var.get() or 8000)
+        except ValueError:
+            stream_status_var.set("stream failed: port must be a number")
+            print("stream failed: port must be a number", flush=True)
+            return
+        try:
+            bitrate = int(stream_bitrate_var.get() or 128)
+        except ValueError:
+            stream_status_var.set("stream failed: bitrate must be a number")
+            print("stream failed: bitrate must be a number", flush=True)
+            return
+        try:
+            s = SimpleStreamer(port=port, bitrate=bitrate)
             s.start()
             gui_streamer[0] = s
             stream_btn.config(text="Stop stream", foreground=_WARN_RED)
@@ -3136,12 +3149,55 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     _style_btn(stream_btn, BTN_STREAM)
     stream_btn.pack(pady=(0, 2))
 
+    # Stream enable checkbox — when on, the station will also broadcast its
+    # mix to an Icecast mount (built-in HTTP streamer; separate server for
+    # --icecast mode).
+    stream_chk = ttk.Checkbutton(stream_card, text="Stream to internet",
+                                 variable=stream_var)
+    stream_chk.pack(anchor="w", pady=(0, 2))
+
+    # Compact stream settings row so they actually do something instead of
+    # being invisible variables.
+    st_row = tk.Frame(stream_card, bg=_CARD_BG)
+    st_row.pack(fill=tk.X, pady=(0, 2))
+    ttk.Label(st_row, text="host", foreground=_SUBTEXT,
+              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
+    ttk.Entry(st_row, textvariable=stream_host_var, width=10).pack(side=tk.LEFT,
+                                                                  padx=(2, 6))
+    ttk.Label(st_row, text="port", foreground=_SUBTEXT,
+              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
+    ttk.Entry(st_row, textvariable=stream_port_var, width=6).pack(side=tk.LEFT,
+                                                                  padx=(2, 6))
+    ttk.Label(st_row, text="mount", foreground=_SUBTEXT,
+              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
+    ttk.Entry(st_row, textvariable=stream_mount_var, width=8).pack(side=tk.LEFT,
+                                                                   padx=(2, 6))
+
+    st_row2 = tk.Frame(stream_card, bg=_CARD_BG)
+    st_row2.pack(fill=tk.X, pady=(0, 2))
+    ttk.Label(st_row2, text="pass", foreground=_SUBTEXT,
+              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
+    ttk.Entry(st_row2, textvariable=stream_pass_var, width=10, show="*").pack(
+        side=tk.LEFT, padx=(2, 6))
+    ttk.Label(st_row2, text="kbps", foreground=_SUBTEXT,
+              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
+    ttk.Entry(st_row2, textvariable=stream_bitrate_var, width=6).pack(side=tk.LEFT,
+                                                                      padx=(2, 6))
+    icecast_chk = ttk.Checkbutton(st_row2, text="Icecast server",
+                                  variable=icecast_var)
+    icecast_chk.pack(side=tk.LEFT, padx=(10, 0))
+
     stream_status_var = tk.StringVar(value="")
     stream_status_lbl = ttk.Label(stream_card, textvariable=stream_status_var,
               font=("Helvetica", 9, "bold"), foreground=_ACCENT, background=_CARD_BG,
               wraplength=420, justify="center")
     stream_status_lbl.pack(pady=(0, 4))
     wrap_labels.append(stream_status_lbl)
+
+    # Persist stream settings whenever any of them change.
+    for _var in (stream_host_var, stream_port_var, stream_mount_var,
+                 stream_pass_var, stream_bitrate_var, stream_var, icecast_var):
+        _var.trace_add("write", lambda *_a: save_stream_cfg())
 
     if not stream_ok:
         # ffmpeg is missing: streaming can't work, so disable the control and
@@ -3330,6 +3386,22 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             _register(child)
 
     _register(main_outer)
+
+    def on_close():
+        # Cleanly stop everything when the window is closed so we don't leave
+        # ffmpeg, the HTTP streamer, or the audio device running in the
+        # background.
+        try:
+            stop_stream()
+        except Exception:
+            pass
+        try:
+            stop()
+        except Exception:
+            pass
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", on_close)
 
     poll()
     root.mainloop()
