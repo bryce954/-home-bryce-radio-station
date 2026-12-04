@@ -3164,6 +3164,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     _style_btn(stream_btn, BTN_STREAM)
     stream_btn.pack(pady=(0, 2))
 
+    setup_btn = tk.Button(stream_card, text="Setup", command=setup_stream,
+                          foreground=_SUBTEXT, background=_PANEL)
+    _style_btn(setup_btn, {"fg": _SUBTEXT, "bg": _PANEL, "accent": _ACCENT_DIM})
+    setup_btn.pack(pady=(0, 2))
+
     # Stream enable checkbox — when on, the station will also broadcast its
     # mix to an Icecast mount (built-in HTTP streamer; separate server for
     # --icecast mode).
