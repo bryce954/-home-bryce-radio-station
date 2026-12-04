@@ -555,7 +555,7 @@ def llm_parse_filename(filename):
         }).encode()
         req = urllib.request.Request(OLLAMA_URL, data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             reply = json.loads(r.read())["message"]["content"]
         data = json.loads(reply)
         result = {
@@ -901,7 +901,7 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=N
             "http://localhost:11434/api/chat", data=body,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             reply = json.loads(r.read())["message"]["content"]
         return reply.strip().strip('"')
     except Exception as e:
@@ -965,7 +965,7 @@ def dj_chat(listener_text, station, model, tracks=None, learning=None):
             OLLAMA_URL, data=body,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             reply = json.loads(r.read())["message"]["content"]
         return reply.strip().strip('"')
     except Exception as e:
@@ -2094,7 +2094,7 @@ def suggest_downloads(tracks, learning, limit=6):
         }).encode()
         req = urllib.request.Request(OLLAMA_URL, data=body,
                                      headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with urllib.request.urlopen(req, timeout=15) as r:
             reply = json.loads(r.read())["message"]["content"]
         data = json.loads(reply)
         if not isinstance(data, list):
@@ -2188,13 +2188,24 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     if target_genre and not any(t.get("genre") == target_genre for t in tracks):
         print(f"(genre-time rule {now.hour}:{target_genre} — no {target_genre} "
               f"tracks in library; normal ordering)", flush=True)
-    suggs = suggest_downloads(tracks, learning)
-    report = crate_report(tracks, learning, suggestions=suggs)
-    print(report)
-    report_path = write_crate_report(tracks, learning, suggestions=suggs)
-    print(f"Crate report saved to {report_path} (you can copy the suggestions from there)")
     order = _genre_order(tracks, learning, genre_time=genre_time, now=now)
     ctx = {"weather": None, "headlines": []}
+    # Crate report + download suggestions are heavy (ollama call). Compute them
+    # in the background so the station starts playing immediately instead of
+    # blocking startup on the LLM.
+    def _crate_report_bg():
+        try:
+            suggs = suggest_downloads(tracks, learning)
+            report = crate_report(tracks, learning, suggestions=suggs)
+            print(report, flush=True)
+            report_path = write_crate_report(tracks, learning, suggestions=suggs)
+            print(f"Crate report saved to {report_path} (you can copy the suggestions from there)",
+                  flush=True)
+        except Exception as e:
+            print(f"(crate report failed: {e})", flush=True)
+
+    threading.Thread(target=_crate_report_bg, daemon=True).start()
+
     # city may be a callable (tk.StringVar) so the GUI can change it live
     get_city = city if callable(city) else lambda: city
     # news_enabled may be a callable (tk.BooleanVar.get) so the checkbox toggles live
