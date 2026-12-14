@@ -3,7 +3,6 @@
 
 import datetime
 import json
-import os
 import shutil
 import sys
 import tempfile
@@ -90,16 +89,9 @@ def test_track_line_uses_metadata():
 def test_llm_intro_fallback_contains_weather_and_news():
     ctx = {"weather": "18°C, clear", "headlines": ["Market rally", "Storm warning"]}
 
-    class _BadResp:
-        def __enter__(self):
-            raise Exception("offline")
-
-        def __exit__(self, *a):
-            return False
-
     orig_urlopen = station.urllib.request.urlopen
     station.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
-        Exception("offline")
+        URLError("offline")
     )
     try:
         text = station.llm_intro("Track.mp3 by Artist - 200s", ctx, "Bryce FM",
@@ -118,7 +110,7 @@ def test_llm_intro_skips_news_when_disabled():
 
     orig_urlopen = station.urllib.request.urlopen
     station.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
-        Exception("offline")
+        URLError("offline")
     )
     try:
         text = station.llm_intro("Track.mp3 by Artist - 200s", ctx, "Bryce FM",
@@ -298,6 +290,23 @@ def test_tracks_play_to_completion_no_overlap():
     assert track_events[1]["start"] == 10.0
     assert track_events[1]["start"] == track_events[0]["start"] + track_events[0]["duration"]
 
+
+def test_free_done_sources_releases_decoded_audio():
+    mixer = station.Mixer(station.SR)
+    import numpy as np
+    audio = np.zeros((station.SR, 2), dtype=np.float32)
+    e0 = {"name": "t0.wav", "audio": audio.copy()}
+    e1 = {"name": "t1.wav", "audio": audio.copy()}
+    e2 = {"name": "t2.wav", "audio": None}  # no audio loaded yet
+    mixer.add(e0, start=0.0)
+    mixer.add(e1, start=10.0)
+    mixer.add(e2, start=20.0)
+    mixer.sources[0]["done"] = True   # t0 finished
+    mixer.sources[1]["done"] = False  # t1 still playing
+    station._free_done_sources(mixer)
+    assert e0["audio"] is None        # freed
+    assert e1["audio"] is not None    # still playing, kept
+    assert e2["audio"] is None        # was already None, stays None
 
 
 def test_news_parses_rss():
@@ -625,7 +634,7 @@ def test_dj_chat_returns_ollama_reply():
 def test_dj_chat_falls_back_when_ollama_offline():
     orig_urlopen = station.urllib.request.urlopen
     station.urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(
-        Exception("offline")
+        URLError("offline")
     )
     try:
         reply = station.dj_chat("play some punk", "Bryce FM", "llama3.2")
@@ -923,6 +932,35 @@ def test_genre_order_unknown_genre_falls_back():
     assert len(order) == 2
 
 
+def test_genre_order_same_genre_chains_blocks():
+    tracks = [
+        {"path": Path("p1.wav"), "name": "p1.wav", "genre": "Punk"},
+        {"path": Path("p2.wav"), "name": "p2.wav", "genre": "Punk"},
+        {"path": Path("j1.wav"), "name": "j1.wav", "genre": "Jazz"},
+        {"path": Path("j2.wav"), "name": "j2.wav", "genre": "Jazz"},
+    ]
+    genre_of = {t["name"]: t["genre"] for t in tracks}
+
+    # same_genre=True: whole genre blocks chained together, each genre contiguous
+    order = station._genre_order(tracks, {}, same_genre=True)
+    assert set(order) == {"p1.wav", "p2.wav", "j1.wav", "j2.wav"}
+    for genre in ("Punk", "Jazz"):
+        seen = False
+        done = False
+        for name in order:
+            if genre_of[name] == genre:
+                if done:
+                    raise AssertionError(f"{genre} block not contiguous: {order}")
+                seen = True
+            elif seen:
+                done = True
+
+    # same_genre=False: round-robin, no same genre back to back
+    order2 = station._genre_order(tracks, {}, same_genre=False)
+    genres2 = [genre_of[n] for n in order2]
+    assert all(genres2[i] != genres2[i + 1] for i in range(len(genres2) - 1)), genres2
+
+
 def test_load_genre_time_ignores_malformed_file():
     home = Path(tempfile.mkdtemp()) / "gthome2"
     home.mkdir()
@@ -1076,7 +1114,7 @@ def test_check_startup_deps_missing_ollama_is_fatal():
     orig_urlopen = station.urllib.request.urlopen
     station.urllib.request.urlopen = _fake_urlopen_that_raises
     try:
-        fatal, warnings = station.check_startup_deps()
+        fatal, _warnings = station.check_startup_deps()
     finally:
         station.urllib.request.urlopen = orig_urlopen
     fatal_text = "\n".join(fatal)
@@ -1092,7 +1130,7 @@ def test_check_startup_deps_returns_lists():
 def test_check_startup_deps_all_present_has_no_fatal():
     # In this environment ollama, Piper, and sounddevice are all present, so
     # there must be no fatal deps blocking startup.
-    fatal, warnings = station.check_startup_deps()
+    fatal, _warnings = station.check_startup_deps()
     assert fatal == [], fatal
 
 
@@ -1121,6 +1159,7 @@ if __name__ == "__main__":
     test_launch_gui_defaults_news_off()
     test_refresh_context_reads_news_callable_each_cycle()
     test_tracks_play_to_completion_no_overlap()
+    test_free_done_sources_releases_decoded_audio()
     test_weather_codes_map()
     test_track_line_uses_metadata()
     test_llm_intro_fallback_contains_weather_and_news()
@@ -1149,6 +1188,7 @@ if __name__ == "__main__":
     test_genre_order_prioritizes_rule_genre()
     test_genre_order_no_rule_gives_normal_ordering()
     test_genre_order_unknown_genre_falls_back()
+    test_genre_order_same_genre_chains_blocks()
     test_load_genre_time_ignores_malformed_file()
     test_infer_genre_maps_known_artists()
     test_filename_meta_parses_artist_title()
