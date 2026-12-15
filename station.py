@@ -1195,11 +1195,13 @@ class SimpleStreamer:
         self.port = port
         self.bitrate = bitrate
         self._pcm_q = queue.Queue(maxsize=64)    # PCM input queue: mixer callback -> ffmpeg stdin
-        # Per-client output queues: each HTTP handler gets its own unbounded
+        # Per-client output queues: each HTTP handler gets its own bounded
         # queue so _drain() broadcasts the identical MP3 byte stream to every
-        # listener without dropping bytes (dropped bytes split MP3 frames and
-        # sound jumbled). Unbounded = put_nowait() never fails, never blocks.
+        # listener. When a listener stalls (spotty WiFi), _drain() drops the
+        # oldest chunk and keeps the newest — a stalled listener can't grow
+        # RAM forever, and dropped MP3 frames are rare (only under backlog).
         self._client_queues = []
+        self._client_max = 16  # MP3 chunks (~4 KB each) per listener queue
         self._clients_lock = threading.Lock()
         self._proc = None
         self._thread = None
@@ -1270,7 +1272,13 @@ class SimpleStreamer:
                     try:
                         q.put_nowait(chunk)
                     except queue.Full:
-                        pass  # unbounded queues, put_nowait never fails
+                        # listener is stalled — drop the oldest chunk so the
+                        # queue can't grow without bound, then queue the fresh one
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        q.put_nowait(chunk)
 
     def _serve(self):
         import http.server
@@ -1289,10 +1297,10 @@ class SimpleStreamer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.flush()  # send headers immediately; don't wait for audio
-                    # Each client gets its own unbounded queue so _drain()
-                    # broadcasts the identical MP3 byte stream to everyone.
+                    # Each client gets its own bounded queue so _drain() can drop
+                    # old chunks when a listener stalls instead of growing RAM.
                     streamer = self.server.streamer
-                    my_q = queue.Queue(maxsize=0)
+                    my_q = queue.Queue(maxsize=streamer._client_max)
                     with streamer._clients_lock:
                         streamer._client_queues.append(my_q)
                     try:
@@ -1510,7 +1518,6 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
     events = []
     t = 0.0          # elapsed seconds since play start
     prev = None
-    intro_texts = []  # intro text from each intro voice event this pass
     prev_line = None  # track_line of the previous track, for intro segues
     for track_count, name in enumerate(order, 1):
         tr = by_name[name]
@@ -1549,10 +1556,7 @@ def build_events(tracks, order, ctx, station, model, voice_dir,
     events.extend(format_clock_events(0.0, t, station, ctx, news_enabled))
     events.sort(key=lambda e: e.get("start", 0.0))
 
-    # Collect intro texts from events that got voiced (preload fills in intro_text
-    # on each voice event via _voice_event). Return them so run_station can fold
-    # them into intro_memory for anti-repetition on the next pass.
-    return events, t, intro_texts
+    return events, t
 
 
 def _output_device(override=None):
@@ -1710,7 +1714,7 @@ def _try_output_device(events, mixer, deadline, started, stop_event, dev,
                         pumped += 1
                         if pumped > 5000:
                             raise RuntimeError(f"headless pump runaway: pos={mixer.pos} target={target} elapsed={time.time()-started:.2f}")
-            except (TypeError, LookupError) as ex:
+            except Exception as ex:  # noqa: BLE001 — any pump error must not kill the broadcast
                 import traceback
                 traceback.print_exc()
                 print(f"play loop iteration error: {ex}", flush=True)
@@ -2329,9 +2333,9 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
         remaining = order[order_pos:]
         if next_track_holder is not None:
             next_track_holder[0] = order[(order_pos + 1) % len(order)]
-        events, _, _intro_texts = build_events(tracks, remaining, ctx, station, model,
-                                              voice_dir, news_enabled=get_news(),
-                                              intro_memory=intro_memory)
+        events, _ = build_events(tracks, remaining, ctx, station, model,
+                                 voice_dir, news_enabled=get_news(),
+                                 intro_memory=intro_memory)
         print(f"set ready — {len(remaining)} tracks — playing", flush=True)
         try:
             if on_started:
@@ -2378,6 +2382,12 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
     if outro is None:
         print(f"Thanks for listening to {station}.")
     print("station off air.")
+    # clean up spoken voice WAVs so they don't accumulate in /tmp forever
+    for f in voice_dir.glob("voice-*.wav"):
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 
 # Radio-station palette — Winamp-classic dark gray/silver chassis with

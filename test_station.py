@@ -258,7 +258,7 @@ def test_refresh_context_reads_news_callable_each_cycle():
 def test_build_events_station_ids_and_times():
     tracks = [{"path": Path("a.wav"), "name": "a.wav", "beats": [], "duration": 10.0,
                "tempo": 120.0}]
-    events, _, _ = station.build_events(tracks, ["a.wav"], {}, "Bryce FM", "llama3.2", Path("/tmp"))
+    events, _ = station.build_events(tracks, ["a.wav"], {}, "Bryce FM", "llama3.2", Path("/tmp"))
     voices = [e for e in events if e["event_type"] == "voice"]
     assert voices[0]["kind"] == "intro"
 
@@ -277,7 +277,7 @@ def test_tracks_play_to_completion_no_overlap():
         {"path": Path("t1.wav"), "name": "t1.wav", "beats": beats,
          "duration": 10.0, "tempo": 120.0},
     ]
-    events, _, _ = station.build_events(tracks, ["t0.wav", "t1.wav"], {}, "Bryce FM",
+    events, _ = station.build_events(tracks, ["t0.wav", "t1.wav"], {}, "Bryce FM",
                                      "llama3.2", Path("/tmp"), news_enabled=False)
     track_events = [e for e in events if e["event_type"] == "track"]
     assert len(track_events) == 2
@@ -492,7 +492,7 @@ def test_build_events_alternates_intro_and_sweeper():
     tracks = [{"path": Path(f"t{i}.wav"), "name": f"t{i}.wav", "beats": [],
                "duration": 10.0, "tempo": 120.0} for i in range(4)]
     order = [f"t{i}.wav" for i in range(4)]
-    events, _, _ = station.build_events(tracks, order, {}, "Bryce FM", "llama3.2",
+    events, _ = station.build_events(tracks, order, {}, "Bryce FM", "llama3.2",
                                      Path("/tmp"))
     voices = [e for e in events if e["event_type"] == "voice"]
     kinds = [v["kind"] for v in voices]

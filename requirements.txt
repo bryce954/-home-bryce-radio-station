@@ -1,0 +1,5 @@
+mutagen
+numpy
+sounddevice
+soundfile
+librosa
