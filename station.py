@@ -857,12 +857,14 @@ def news(url, limit=5):
 
 
 def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=None,
-              prev_track=None):
+              prev_track=None, on_ollama=None):
     """One short DJ paragraph: weather + optional news + next track; falls back canned.
 
     intro_memory: recent intro strings. The LLM is told not to repeat phrases or
     themes from them, so the DJ doesn't sound like a broken record.
-    prev_track: the previous track's line; the DJ segues from it naturally."""
+    prev_track: the previous track's line; the DJ segues from it naturally.
+    on_ollama: optional callback(ok) reporting whether the ollama call succeeded
+    (used for the offline indicator dot). Runs on whichever thread calls this."""
     now = datetime.datetime.now().strftime("%I:%M %p")
     weather_text = ctx.get("weather") or f"the weather in {DEFAULT_CITY}"
     headlines = ctx.get("headlines") or [] if news_enabled else []
@@ -904,9 +906,15 @@ def llm_intro(track_line, ctx, station, model, news_enabled=True, intro_memory=N
         )
         with urllib.request.urlopen(req, timeout=15) as r:
             reply = json.loads(r.read())["message"]["content"]
+        ctx["ollama_ok"] = True
+        if on_ollama is not None:
+            on_ollama(True)
         return reply.strip().strip('"')
     except (OSError, json.JSONDecodeError) as e:
         print(f"(ollama unavailable: {e}; canned intro)", flush=True)
+        ctx["ollama_ok"] = False
+        if on_ollama is not None:
+            on_ollama(False)
         global _canned_idx
         template = _CANNED_INTROS[_canned_idx % len(_CANNED_INTROS)]
         _canned_idx += 1
@@ -990,7 +998,7 @@ def voice(text, out_path):
 
 
 def _voice_event(event, track_line, ctx, station, model, voice_dir,
-                 intro_memory=None):
+                 intro_memory=None, on_ollama=None):
     if event["audio"] is not None:
         return
     kind = event["kind"]
@@ -998,7 +1006,8 @@ def _voice_event(event, track_line, ctx, station, model, voice_dir,
         text = llm_intro(track_line, ctx, station, model,
                          event.get("news_enabled", True),
                          intro_memory=intro_memory,
-                         prev_track=event.get("prev_track"))
+                         prev_track=event.get("prev_track"),
+                         on_ollama=on_ollama)
     elif kind == "station_id" or kind == "sweeper":
         text = f"You're listening to {station}, your local AI radio station."
     elif kind == "weather":
@@ -1208,6 +1217,20 @@ class SimpleStreamer:
         self._feed_thread = None
         self._httpd = None
         self._stop = threading.Event()
+        # MP3 bytes actually handed to client queues (never counted for dropped
+        # chunks) — /stats reports this so the broadcaster can see delivery.
+        self._bytes_sent = 0
+        self._stats_lock = threading.Lock()
+
+    @property
+    def listener_count(self):
+        with self._clients_lock:
+            return len(self._client_queues)
+
+    @property
+    def bytes_sent(self):
+        with self._stats_lock:
+            return self._bytes_sent
 
     def start(self):
         cmd = [
@@ -1271,6 +1294,9 @@ class SimpleStreamer:
                 for q in self._client_queues:
                     try:
                         q.put_nowait(chunk)
+                        # count bytes actually delivered (never dropped ones)
+                        with self._stats_lock:
+                            self._bytes_sent += len(chunk)
                     except queue.Full:
                         # listener is stalled — drop the oldest chunk so the
                         # queue can't grow without bound, then queue the fresh one
@@ -1333,6 +1359,16 @@ class SimpleStreamer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(title.encode("utf-8"))
+                elif self.path == "/stats":
+                    # JSON stats: listener count + bytes delivered so far.
+                    streamer = self.server.streamer
+                    stats = json.dumps({"listeners": streamer.listener_count,
+                                        "bytes_sent": streamer.bytes_sent}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(stats)
                 else:
                     self.send_response(404)
                     self.send_header("Content-Type", "text/plain")
@@ -1723,7 +1759,8 @@ def _try_output_device(events, mixer, deadline, started, stop_event, dev,
 
 def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
          ctx=None, station=None, model=None, stop_event=None, skip_event=None,
-         pause_event=None, volume_control=None, streamer=None, on_mixer=None):
+         pause_event=None, volume_control=None, streamer=None, on_mixer=None,
+         on_ollama=None):
     global current_track
     deadline = time.time() + total_sec if stop_at else None
     started = time.time()
@@ -1773,7 +1810,8 @@ def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
                 elapsed = time.time() - started
             try:
                 if e.get("is_voice"):
-                    _voice_event(e, e.get("track_line", ""), ctx, station, model, voice_dir)
+                    _voice_event(e, e.get("track_line", ""), ctx, station, model, voice_dir,
+                                 on_ollama=on_ollama)
                 else:
                     _load_track(e)
             except (OSError, mutagen.MutagenError, ValueError, subprocess.CalledProcessError,
@@ -1888,25 +1926,30 @@ def refresh_context(city, news_url, ctx, wake_event=None, on_weather=None,
         try:
             c = city() if callable(city) else city
             ctx["weather"] = weather(c)
+            ctx["weather_ok"] = True
             print(f"(weather: {ctx['weather']})", flush=True)
             if on_weather:
                 on_weather(ctx["weather"])
         except (OSError, ValueError) as e:
             print(f"(weather unavailable: {e})", flush=True)
             ctx["weather"] = None
+            ctx["weather_ok"] = False
         if get_news():
             try:
                 ctx["headlines"] = news(news_url)
+                ctx["news_ok"] = True
                 print(f"(news: {len(ctx['headlines'])} headlines)", flush=True)
                 if on_headlines:
                     on_headlines(ctx["headlines"])
             except (OSError, ET.ParseError) as e:
                 print(f"(news unavailable: {e})", flush=True)
                 ctx["headlines"] = []
+                ctx["news_ok"] = False
         else:
             # News is off — clear any stale headlines so no news voice events
             # can be built from a previously fetched feed.
             ctx["headlines"] = []
+            ctx["news_ok"] = None  # news is disabled, not offline
         if wake_event is not None:
             wake_event.wait(WEATHER_REFRESH)
             wake_event.clear()
@@ -2252,7 +2295,7 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
                 stream_mount="/station", stream_password="hackme",
                 stream_bitrate=128, icecast=False, external_streamer=None,
                 on_prompt=None, genre_time=None, write_tags=False,
-                same_genre=False):
+                same_genre=False, after_tracks=0, on_ollama=None):
     stop_at = time.time() + hours * 3600 if hours else None
     voice_dir = Path(tempfile.gettempdir()) / "radio-voice"
     voice_dir.mkdir(exist_ok=True)
@@ -2262,11 +2305,18 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
         sys.exit(f"no audio files in {music_dir} (try: python3 station.py --demo)")
     track_lookup = {t["name"]: t for t in tracks}
     learning = load_learning()
+    # "Never play again" ban list: banned track names are kept out of every pass.
+    banned = set(learning.get("banned", []))
+    if banned:
+        tracks = [t for t in tracks if t["name"] not in banned]
+        track_lookup = {t["name"]: t for t in tracks}
+        print(f"(banned {len(banned)} track(s) from playback)", flush=True)
     # intro_memory: recent DJ intro texts used to avoid repeating phrases/themes
     intro_memory = list(learning.get("intro_memory", []))
     INTRO_MEMORY_LEN = 8  # keep the last 8 intros in rotation memory
     genre_time = load_genre_time() if genre_time is None else dict(genre_time)
     now = datetime.datetime.now()
+    tracks_played = 0  # counts tracks played across passes (for --after-tracks)
     target_genre = None
     if genre_time:
         for spec, genre in genre_time.items():
@@ -2278,7 +2328,8 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
               f"tracks in library; normal ordering)", flush=True)
     order = _genre_order(tracks, learning, genre_time=genre_time, now=now,
                          same_genre=same_genre)
-    ctx = {"weather": None, "headlines": []}
+    ctx = {"weather": None, "headlines": [], "weather_ok": None, "news_ok": None,
+           "ollama_ok": None}
     # Crate report + download suggestions are heavy (ollama call). Compute them
     # in the background so the station starts playing immediately instead of
     # blocking startup on the LLM.
@@ -2329,6 +2380,10 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
 
     order_pos = 0
     while not (stop_event and stop_event.is_set()):
+        if after_tracks and tracks_played >= after_tracks:
+            print(f"after-tracks limit reached ({tracks_played}/{after_tracks}) — off air",
+                  flush=True)
+            break
         request = take_request()  # conversational request, consumed once per pass
         remaining = order[order_pos:]
         if next_track_holder is not None:
@@ -2342,11 +2397,12 @@ def run_station(music_dir, station, model, city, news_url, hours, device=None,
                 on_started()
             play(events, None, stop_at, device, voice_dir, tracks, ctx, station, model,
                  stop_event, skip_event, pause_event, volume_control, streamer=streamer,
-                 on_mixer=on_mixer)
+                 on_mixer=on_mixer, on_ollama=on_ollama)
         except sd.PortAudioError as e:
             print(f"play error: {e}; retrying in 1s…", flush=True)
             time.sleep(1)
             continue
+        tracks_played += len(remaining)
         # Fold this pass's intro texts into intro_memory so the DJ doesn't
         # repeat phrases or themes on the next pass. Persist to learning.
         spoken = [e.get("intro_text") for e in events
@@ -2540,6 +2596,32 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     font_widgets.append((station_lbl, ("Helvetica", 20, "bold")))
     tk.Label(header_inner, text="  AI Radio Station", font=("Helvetica", 9),
               foreground=_SUBTEXT, background=_PANEL).pack(side=tk.LEFT, anchor="w")
+    # offline indicator dots: ollama / weather / news (green=online, red=offline,
+    # gray=not yet known / disabled), then the on-air indicator far right.
+    status_dots = {}
+
+    def _dot(letter, name):
+        lbl = tk.Label(header_inner, text=f"●{letter}", font=("Helvetica", 10, "bold"),
+                       foreground="#666666", background=_PANEL)
+        lbl.pack(side=tk.RIGHT, anchor="e", padx=(6, 0))
+        font_widgets.append((lbl, ("Helvetica", 10, "bold")))
+        status_dots[name] = lbl
+        return lbl
+
+    def _set_dot(name, ok):
+        lbl = status_dots.get(name)
+        if lbl is None:
+            return
+        if ok is True:
+            lbl.config(foreground=_OK_GREEN)
+        elif ok is False:
+            lbl.config(foreground=_WARN_RED)
+        else:
+            lbl.config(foreground="#666666")
+
+    _dot("N", "news")
+    _dot("W", "weather")
+    _dot("O", "ollama")
     air_dot = tk.Label(header_inner, text="● OFF AIR", font=("Helvetica", 12, "bold"),
                        foreground=_WARN_RED, background=_PANEL)
     air_dot.pack(side=tk.RIGHT, anchor="e")
@@ -2631,6 +2713,19 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     def skip():
         skip_event.set()
 
+    def ban_track():
+        """Ban the current (or next queued) track so it never plays again."""
+        name = current_track or (next_track_holder[0] if next_track_holder[0] != "—" else None)
+        if not name:
+            return
+        banned = set(learning.get("banned", []))
+        banned.add(name)
+        learning["banned"] = sorted(banned)
+        save_learning(learning)
+        info_var.set(f"banned: {name}")
+        print(f"banned {name}", flush=True)
+        skip()  # move on to the next track
+
     def on_volume(val):
         volume_control["value"] = float(val) / 100.0
         save_config({"city": city_var.get(), "music_dir": music_dir[0],
@@ -2663,6 +2758,11 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                          foreground=_TEXT, background="#2b2b2b")
     _style_btn(skip_btn, BTN_TRANSPORT)
     skip_btn.pack(side=tk.LEFT, padx=2)
+
+    ban_btn = tk.Button(tport_inner, text="🚫 Ban", command=ban_track,
+                        foreground=_TEXT, background="#2b2b2b")
+    _style_btn(ban_btn, BTN_TRANSPORT)
+    ban_btn.pack(side=tk.LEFT, padx=2)
 
     ttk.Label(tport_inner, text="Vol", foreground=_SUBTEXT, background=_PANEL).pack(side=tk.LEFT, padx=(20, 2))
     volume_scale = ttk.Scale(tport_inner, from_=0, to=100, value=80,
@@ -2852,6 +2952,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             peak = 0.0
         import math
         active = not (mixer is None or mixer.paused) if mixer is not None else False
+        s = gui_streamer[0]
+        stream_listeners_var.set(f"listeners: {s.listener_count}" if s is not None else "listeners: 0")
         vis_phase[0] += 0.25
         for i, line in enumerate(vis_lines):
             if active:
@@ -3226,6 +3328,7 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             gui_streamer[0] = s
             stream_btn.config(text="Stop stream", foreground=_WARN_RED)
             stream_status_var.set(f"Streaming: http://<this-computer>:{stream_port_var.get() or 8000}/")
+            stream_listeners_var.set("listeners: 0")
             print("stream started", flush=True)
             # Restart the station with the streamer wired in as external_streamer,
             # so play() runs headless (no sd.OutputStream) and local audio is off.
@@ -3337,6 +3440,12 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     stream_status_lbl.pack(pady=(0, 4))
     wrap_labels.append(stream_status_lbl)
 
+    stream_listeners_var = tk.StringVar(value="listeners: 0")
+    stream_listeners_lbl = ttk.Label(stream_card, textvariable=stream_listeners_var,
+              font=("Helvetica", 9), foreground=_SUBTEXT, background=_CARD_BG)
+    stream_listeners_lbl.pack(pady=(0, 4))
+    wrap_labels.append(stream_listeners_lbl)
+
     # Persist stream settings whenever any of them change.
     for _var in (stream_host_var, stream_port_var, stream_mount_var,
                  stream_pass_var, stream_bitrate_var, stream_var, icecast_var):
@@ -3349,10 +3458,12 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         stream_status_var.set("Streaming unavailable — ffmpeg not installed")
 
     def show_weather(w):
-        root.after(0, lambda: weather_var.set(w))
+        root.after(0, lambda: (weather_var.set(w),
+                               _set_dot("weather", bool(w))))
 
     def show_headlines(hs):
-        root.after(0, lambda: headlines_var.set(" | ".join(hs) if hs else ""))
+        root.after(0, lambda: (headlines_var.set(" | ".join(hs) if hs else ""),
+                               _set_dot("news", bool(hs))))
 
     city_timer = {}
 
@@ -3426,10 +3537,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         def on_playing():
             root.after(0, lambda: (status_var.set("On air"),
                                    air_dot.config(text="● ON AIR", foreground=air_color())))
+        def on_ollama(ok):
+            root.after(0, lambda: _set_dot("ollama", ok))
         try:
             run_station(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc,
                         on_started=on_playing, wake_event=wk, on_weather=ow,
-                        on_headlines=oh, next_track_holder=next_track_holder,
+                        on_headlines=oh, on_ollama=on_ollama,
+                        next_track_holder=next_track_holder,
                         news_enabled=news_var.get,
                         on_mixer=lambda m: mixer_holder.__setitem__(0, m),
                         # GUI owns the streamer lifecycle (start_stream /
@@ -3622,6 +3736,10 @@ def main():
                     help="write looked-up genres back to MP3 ID3 tags")
     ap.add_argument("--same-genre", action="store_true",
                     help="chain same-genre tracks together instead of round-robin")
+    ap.add_argument("--volume", type=int, default=None,
+                    help="output volume 0-100 (default: full / 100)")
+    ap.add_argument("--after-tracks", type=int, default=0,
+                    help="stop after this many tracks (0 = run forever)")
     args = ap.parse_args()
     news_enabled = not args.no_news
 
@@ -3706,14 +3824,16 @@ def main():
             print("warning: " + " | ".join(warnings), file=sys.stderr, flush=True)
 
         print(f"Station {args.station} on air — {music_dir}")
+        volume_control = {"value": args.volume / 100.0} if args.volume is not None else None
         run_station(music_dir, args.station, args.model, args.city, args.news,
                     args.hours, args.device, news_enabled=news_enabled,
+                    volume_control=volume_control,
                     stream=args.stream, stream_host=args.stream_host,
                     stream_port=args.stream_port, stream_mount=args.stream_mount,
                     stream_password=args.stream_password,
                     stream_bitrate=args.stream_bitrate, icecast=args.icecast,
                     write_tags=args.write_tags, same_genre=args.same_genre,
-                    on_prompt=print)
+                    after_tracks=args.after_tracks, on_prompt=print)
     except KeyboardInterrupt:
         print("station off air.")
     except (OSError, sd.PortAudioError, ValueError) as e:

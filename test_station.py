@@ -1204,6 +1204,120 @@ def test_check_startup_deps_ffmpeg_missing_is_warning_not_fatal():
     assert any("ffmpeg" in w for w in warnings), warnings
 
 
+def test_streamer_counts_listeners_and_bytes_sent():
+    # SimpleStreamer reports live listener and byte counts for /stats without
+    # ffmpeg even running: only bytes actually handed to client queues count,
+    # dropped ones never do.
+    s = station.SimpleStreamer(port=8099, bitrate=64)
+    assert s.listener_count == 0
+    assert s.bytes_sent == 0
+    with s._clients_lock:
+        s._client_queues.append(object())
+        s._client_queues.append(object())
+    assert s.listener_count == 2
+    with s._clients_lock:
+        s._client_queues.pop()
+    assert s.listener_count == 1
+    with s._stats_lock:
+        s._bytes_sent += 1234
+    assert s.bytes_sent == 1234
+
+
+def test_volume_control_sets_master_gain():
+    # --volume / the GUI volume knob sets mixer.master_gain on every pump
+    # iteration so the whole mix (local or streamed) plays quieter/louder.
+    import sounddevice as sd
+    orig_query, orig_stream, orig_sleep = sd.query_devices, sd.OutputStream, sd.sleep
+    opened = []
+
+    class _Stream:
+        def __enter__(self):
+            opened.append(True)
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    sd.query_devices = lambda: [{"name": "hw:0", "max_output_channels": 2}]
+    sd.OutputStream = lambda *a, **k: _Stream()
+    sd.sleep = lambda ms: None
+
+    try:
+        station.current_track = None
+        SR = station.SR
+        tr = {"path": Path("t.wav"), "name": "t.wav",
+              "audio": np.zeros((int(0.3 * SR), 2), dtype=np.float32),
+              "duration": 0.3, "tempo": 120.0, "beats": []}
+        ev = {"event_type": "track", "path": tr["path"], "start": 0.0,
+              "track": "t.wav", "audio": tr["audio"], "gain": 1.0,
+              "duration": 0.3, "beats": []}
+        events = [ev]
+        captured = {}
+        class _Sink:
+            pass
+        streamer = _Sink()
+        streamer.write = lambda data: None
+        station.play(events, None, None, streamer=streamer,
+                     volume_control={"value": 0.5},
+                     on_mixer=lambda m: captured.setdefault("mixer", m))
+        assert captured["mixer"].master_gain == 0.5
+    finally:
+        sd.query_devices, sd.OutputStream, sd.sleep = (
+            orig_query, orig_stream, orig_sleep)
+
+
+def test_ban_list_filters_tracks():
+    # A banned track name (from learning["banned"]) is kept out of every pass:
+    # it never reaches the ordering / playback, the other tracks do.
+    import tempfile
+    fake_tracks = [
+        {"name": "keep.mp3", "genre": "Rock"},
+        {"name": "ban_me.mp3", "genre": "Rock"},
+    ]
+    seen = {}
+
+    def fake_scan(mdir, write_tags=False):
+        return list(fake_tracks)
+
+    def fake_genre_order(tracks, *a, **k):
+        seen["tracks"] = [t["name"] for t in tracks]
+        return [t["name"] for t in tracks]
+
+    origs = (station.scan, station._genre_order, station.load_learning,
+             station.suggest_downloads, station.crate_report,
+             station.write_crate_report, station.save_learning,
+             station.load_genre_time, station.refresh_context, station.take_request,
+             station.weather, station.news, station.voice)
+    station.scan = fake_scan
+    station._genre_order = fake_genre_order
+    station.load_learning = lambda: {"banned": {"ban_me.mp3"}}
+    station.suggest_downloads = lambda *a, **k: []
+    station.crate_report = lambda *a, **k: ""
+    station.write_crate_report = lambda *a, **k: None
+    station.save_learning = lambda *a, **k: None
+    station.load_genre_time = lambda *a, **k: {}
+    station.refresh_context = lambda *a, **k: None
+    station.take_request = lambda *a, **k: None
+    station.weather = lambda *a, **k: None
+    station.news = lambda *a, **k: []
+    station.voice = lambda *a, **k: None
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            stop_event = threading.Event()
+            stop_event.set()  # never enter the play loop
+            station.run_station(d, "Bryce FM", "llama3.2", "Portland",
+                                "http://example.com/rss", None,
+                                stop_event=stop_event)
+    finally:
+        (station.scan, station._genre_order, station.load_learning,
+         station.suggest_downloads, station.crate_report,
+         station.write_crate_report, station.save_learning,
+         station.load_genre_time, station.refresh_context, station.take_request,
+         station.weather, station.news, station.voice) = origs
+    assert "ban_me.mp3" not in seen["tracks"], seen
+    assert "keep.mp3" in seen["tracks"], seen
+
+
 if __name__ == "__main__":
     test_default_music_dir_picks_existing_folder()
     test_default_music_dir_falls_back_to_music()
@@ -1252,4 +1366,7 @@ if __name__ == "__main__":
     test_check_startup_deps_returns_lists()
     test_check_startup_deps_all_present_has_no_fatal()
     test_check_startup_deps_ffmpeg_missing_is_warning_not_fatal()
+    test_streamer_counts_listeners_and_bytes_sent()
+    test_volume_control_sets_master_gain()
+    test_ban_list_filters_tracks()
     print("all station.py tests passed")
