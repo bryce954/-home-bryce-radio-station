@@ -415,6 +415,58 @@ def test_current_track_anchored_to_stream_open_not_play_call():
         f"expected current_track=t.wav (stream-open anchored), got {station.current_track!r}"
 
 
+def test_play_headless_streaming_does_not_grab_soundcard():
+    # "On air" with a streamer must not open sd.OutputStream — the soundcard
+    # stays free for VLC — while the mixer still pumps a continuous mix into
+    # the streamer sink and current_track stays in sync.
+    import sounddevice as sd
+    orig_query, orig_stream, orig_sleep = sd.query_devices, sd.OutputStream, sd.sleep
+    opened = []
+
+    class _Stream:
+        def __enter__(self):
+            opened.append(True)
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    sd.query_devices = lambda: [{"name": "hw:0", "max_output_channels": 2}]
+    sd.OutputStream = lambda *a, **k: _Stream()
+    sd.sleep = lambda ms: None
+
+    try:
+        station.current_track = None
+        SR = station.SR
+        tr = {"path": Path("t.wav"), "name": "t.wav",
+              "audio": np.zeros((int(0.3 * SR), 2), dtype=np.float32),
+              "duration": 0.3, "tempo": 120.0, "beats": []}
+        ev = {"event_type": "track", "path": tr["path"], "start": 0.0,
+              "track": "t.wav", "audio": tr["audio"], "gain": 1.0,
+              "duration": 0.3, "beats": []}
+        events = [ev]
+        mixer = station.Mixer(SR)
+        mixer.add(ev, start=0.0, gain=1.0, gain_fn=None)
+        stop_event = threading.Event()
+        fed = []
+        # Assign `write` on the instance: a function stored on the class would
+        # be bound as a method and receive (self, data) = 2 args.
+        class _Sink:
+            pass
+
+        streamer = _Sink()
+        streamer.write = lambda data: fed.append(data)
+        station.play(events, None, None, streamer=streamer,
+                     stop_event=stop_event)
+        assert not opened, \
+            "sd.OutputStream must not be opened when streaming (headless)"
+        assert fed, "streamer sink must receive the mix"
+        assert station.current_track == "t.wav"
+    finally:
+        sd.query_devices, sd.OutputStream, sd.sleep = (
+            orig_query, orig_stream, orig_sleep)
+
+
 def test_format_clock_inserts_news_weather_station_id():
     # format_clock_events emits events at 15-min marks strictly between
     # from_t and to_t: news at :30, weather at :15/:45, station ID at :00.
@@ -1172,6 +1224,7 @@ if __name__ == "__main__":
     test_wake_event_path_skips_time_sleep()
     test_no_wake_event_uses_time_sleep()
     test_current_track_anchored_to_stream_open_not_play_call()
+    test_play_headless_streaming_does_not_grab_soundcard()
     test_record_feedback_counts_plays_skips_and_skips_streak()
     test_genre_order_weights_by_learning()
     test_dj_chat_sends_library_context_to_ollama()

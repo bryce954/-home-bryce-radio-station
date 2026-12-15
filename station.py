@@ -39,6 +39,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from pathlib import Path
 
 import mutagen
@@ -412,7 +413,7 @@ def _ensure_beats(track):
             cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}
         except (OSError, json.JSONDecodeError):
             cache = {}
-        cache[track["name"]] = {
+        cache[track.get("track") or track["name"]] = {
             "tempo": track["tempo"], "beats": list(track["beats"]),
             "duration": track["duration"],
             "artist": track.get("artist", ""), "title": track.get("title", ""),
@@ -421,7 +422,7 @@ def _ensure_beats(track):
         }
         cache_path.write_text(json.dumps(cache, indent=1))
     except (OSError, sf.LibsndfileError, ValueError) as ex:
-        print(f"(beat analysis skipped for {track['name']}: {ex})", flush=True)
+        print(f"(beat analysis skipped for {track.get('track') or track['name']}: {ex})", flush=True)
         track.setdefault("beats", [])
 
 
@@ -1639,18 +1640,35 @@ def _free_done_sources(mixer):
 
 
 def _try_output_device(events, mixer, deadline, started, stop_event, dev,
-                       skip_event=None, pause_event=None, volume_control=None):
+                       skip_event=None, pause_event=None, volume_control=None,
+                       headless=False):
+    """Run the mix loop until stop/skip/deadline/all-done.
+
+    When `headless` is True (we're broadcasting), the local soundcard is never
+    opened — the mixer callback is pumped manually at ~real time and feeds
+    only the streamer sink — leaving the soundcard free for VLC (or anything
+    else). Otherwise audio plays locally through `sd.OutputStream` as before.
+    """
     global current_track
-    print(f"play(): opening audio stream on device {dev}…", flush=True)
-    with sd.OutputStream(samplerate=SR, channels=2, dtype="float32",
-                         device=dev, callback=mixer.callback):
+    if not headless:
+        print(f"play(): opening audio stream on device {dev}…", flush=True)
+    ctx = (sd.OutputStream(samplerate=SR, channels=2, dtype="float32",
+                           device=dev, callback=mixer.callback)
+           if not headless else nullcontext())
+    with ctx:
         # Re-anchor the clock to the moment audio actually starts rendering.
         # `started` (from play()) is captured before the stream opens, so
         # elapsed would run ahead of the mixer's real render position and the
         # GUI would show the next track before the audio switches to it.
         started = time.time()
-        print("play(): audio stream open, playing…", flush=True)
+        if not headless:
+            print("play(): audio stream open, playing…", flush=True)
         last_track = None
+        if headless:
+            # Drive the mixer callback ourselves so the streamer sink receives
+            # a continuous mix at ~real time without a sounddevice stream.
+            chunk = 1024  # frames per pump (~23 ms at 44.1 kHz)
+            buf = np.zeros((chunk, 2), dtype="float32")
         while True:
             try:
                 if stop_event is not None and stop_event.is_set():
@@ -1681,9 +1699,22 @@ def _try_output_device(events, mixer, deadline, started, stop_event, dev,
                     last_track = track
                     current_track = track
                     print(f"now playing: {track}", flush=True)
+                if headless:
+                    # Pump catch-up frames so mixer position tracks real time;
+                    # each pump feeds self.sink (the streamer) full-level mix.
+                    target = int((time.time() - started) * SR)
+                    pumped = 0
+                    while mixer.pos < target:
+                        n = min(chunk, target - mixer.pos)
+                        mixer.callback(buf[:n], n, None, None)
+                        pumped += 1
+                        if pumped > 5000:
+                            raise RuntimeError(f"headless pump runaway: pos={mixer.pos} target={target} elapsed={time.time()-started:.2f}")
             except (TypeError, LookupError) as ex:
+                import traceback
+                traceback.print_exc()
                 print(f"play loop iteration error: {ex}", flush=True)
-            sd.sleep(50)
+            sd.sleep(50 if not headless else 15)
 
 
 def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
@@ -1746,6 +1777,22 @@ def play(events, total_sec, stop_at, device=None, voice_dir=None, tracks=None,
                 print(f"preload error on {e.get('track', e.get('kind', '?'))}: {ex}", flush=True)
 
     threading.Thread(target=preload, daemon=True).start()
+
+    # Broadcasting (streamer wired): do not open the local soundcard — leave
+    # it free for VLC (or anything else). The mixer loop pumps the mix into
+    # the streamer sink at ~real time instead. Not streaming: local output
+    # uses the soundcard exactly as before.
+    if streamer is not None:
+        mixer = make_mixer()
+        if on_mixer is not None:
+            on_mixer(mixer)
+        try:
+            _try_output_device(events, mixer, deadline, started, stop_event,
+                               None, skip_event, pause_event, volume_control,
+                               headless=True)
+        finally:
+            preload_done.set()
+        return
 
     devices = sd.query_devices()
     candidates = []
@@ -3158,16 +3205,24 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                 stream_status_var.set(f"stream failed: {e}")
                 print(f"stream start error: {e}", flush=True)
                 return
+            # If the station is already on air in local mode (soundcard open),
+            # restart it headless so the soundcard is released and only the
+            # stream goes out — nothing plays through the local speakers while
+            # streaming.
+            was_playing = state["playing"]
+            if was_playing:
+                stop()
+                station_thread[0].join(timeout=5)
             gui_streamer[0] = s
             stream_btn.config(text="Stop stream", foreground=_WARN_RED)
             stream_status_var.set(f"Streaming: http://<this-computer>:{stream_port_var.get() or 8000}/")
             print("stream started", flush=True)
-            # Wire the streamer into the live mixer so VLC hears the same audio
-            # as the local speakers. No station restart needed — the mixer
-            # callback reads self.sink on every frame, so this takes effect
-            # immediately on the next audio buffer. If the station isn't on
-            # air yet, the streamer is wired in when "Go on air" starts it
-            # (external_streamer is passed to run_station).
+            # Restart the station with the streamer wired in as external_streamer,
+            # so play() runs headless (no sd.OutputStream) and local audio is off.
+            if was_playing:
+                start()
+            # If the station isn't on air yet, the streamer is wired in when
+            # "Go on air" starts it (external_streamer is passed to run_station).
             mixer = mixer_holder[0]
             if mixer is not None:
                 mixer.set_sink(s.write)
@@ -3181,6 +3236,13 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     def stop_stream():
         s = gui_streamer[0]
         if s is not None:
+            # If the station is on air, stop it first so the soundcard is
+            # released; we'll restart it in local mode (soundcard on, no
+            # stream) once the streamer is gone.
+            was_playing = state["playing"]
+            if was_playing:
+                stop()
+                station_thread[0].join(timeout=5)
             try:
                 # Unwire the streamer from the live mixer so local playback
                 # stops feeding the broadcast. The mixer callback reads
@@ -3192,9 +3254,16 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             except OSError as e:
                 print(f"stream stop error: {e}", flush=True)
             gui_streamer[0] = None
-        stream_btn.config(text="Start stream", foreground=_OK_GREEN)
-        stream_status_var.set("")
-        print("stream stopped", flush=True)
+            stream_btn.config(text="Start stream", foreground=_OK_GREEN)
+            stream_status_var.set("")
+            print("stream stopped", flush=True)
+            # Restart the station without a streamer so local audio comes back.
+            if was_playing:
+                start()
+        else:
+            stream_btn.config(text="Start stream", foreground=_OK_GREEN)
+            stream_status_var.set("")
+            print("stream stopped", flush=True)
 
     def toggle_stream():
         if gui_streamer[0] is None:
