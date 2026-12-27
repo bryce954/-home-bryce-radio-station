@@ -518,28 +518,33 @@ def test_voice_event_new_kinds():
     assert ev["audio"] is not None
 
 
-def test_show_error_does_not_create_second_tk():
-    # Module under test: station.show_error. Behaviour: with a Tk root already
-    # running, show_error must reuse it (via Toplevel) and never create a second
-    # tk.Tk() instance — a second Tk can hard-crash X11 on Linux, which is the
-    # most likely cause of "everything just crashed" from the desktop launcher.
-    import tkinter as tk
-    from tkinter import messagebox
+def test_show_error_reuses_qapplication():
+    # Module under test: station.show_error. Behaviour: show_error must reuse
+    # the existing QApplication instance and never create a second one (a second
+    # QApplication can hard-crash the windowing system).
+    from PySide6.QtWidgets import QApplication
 
-    root = tk.Tk()
-    root.withdraw()
+    app = QApplication.instance() or QApplication([])
     shown = []
-    orig_showerror = messagebox.showerror
-    messagebox.showerror = lambda title, message, parent=None: shown.append((title, message, parent))
+    # Patch QMessageBox.exec to capture the dialog without actually blocking.
+    from PySide6.QtWidgets import QMessageBox
+    real_exec = QMessageBox.exec
+
+    def capture_exec(self):
+        shown.append((self.windowTitle(), self.text()))
+        return QMessageBox.Ok
+
+    QMessageBox.exec = capture_exec
     try:
-        first_root = tk._default_root
+        before = QApplication.instance()
         station.show_error("title", "message")
-        assert tk._default_root is first_root, "show_error replaced the Tk root"
-        assert root.winfo_exists(), "show_error destroyed the Tk root"
-        assert shown, "messagebox.showerror was not called"
+        after = QApplication.instance()
+        assert after is before, "show_error replaced the QApplication instance"
+        assert shown, "QMessageBox.exec was not called"
+        assert shown[0][0] == "title", shown
+        assert shown[0][1] == "message", shown
     finally:
-        messagebox.showerror = orig_showerror
-        root.destroy()
+        QMessageBox.exec = real_exec
 
 
 def test_record_feedback_counts_plays_skips_and_skips_streak():
@@ -1333,7 +1338,7 @@ if __name__ == "__main__":
     test_build_events_alternates_intro_and_sweeper()
     test_format_clock_inserts_news_weather_station_id()
     test_voice_event_new_kinds()
-    test_show_error_does_not_create_second_tk()
+    test_show_error_reuses_qapplication()
     test_news_parses_rss()
     test_wake_event_path_skips_time_sleep()
     test_no_wake_event_uses_time_sleep()

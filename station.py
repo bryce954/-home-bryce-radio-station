@@ -53,7 +53,9 @@ DUCK = 0.5           # music gain while the DJ is speaking
 CLICK = 0.01         # fade seconds at segment edges so nothing clicks
 AUDIO_EXTS = {".wav", ".flac", ".ogg", ".aiff", ".m4a", ".mp4", ".mp3"}
 CACHE = ".radio_cache.json"
-PIPER_MODEL = "/run/media/bryce/4a5d1af4-cc2d-4419-9029-222cd1a87d08/home-bryce/-home-bryce-radio-station/piper/en_US-lessac-medium.onnx"
+# Piper TTS model + config bundled in this repo's piper/ folder.
+_REPO_DIR = Path(__file__).resolve().parent
+PIPER_MODEL = str(_REPO_DIR / "piper" / "en_US-lessac-medium.onnx")
 PIPER_CFG = PIPER_MODEL + ".json"
 DEFAULT_STATION = "Bryce FM"
 NORM_TARGET = 0.85   # peak level each song is normalized to
@@ -613,7 +615,7 @@ def lookup_track(path):
         # filename parse gave only one side (or nothing) → ask the local LLM
         if not (artist and title):
             parsed = llm_parse_filename(path.name)
-            if parsed.get("artist") and parsed.get("title"):
+            if parsed and parsed.get("artist") and parsed.get("title"):
                 artist = parsed["artist"]
                 title = parsed["title"]
                 source = "llm"
@@ -739,7 +741,7 @@ def write_meta(path, meta):
             m["genre"] = meta["genre"]
         m.save()
         return True
-    except (OSError, mutagen.MutagenError) as e:
+    except Exception as e:  # any failure -> False, never a crash on bad tags
         print(f"(could not write tags to {path.name}: {e})", flush=True)
         return False
 
@@ -2479,92 +2481,264 @@ BTN_STREAM_LIVE = {"fg": "#000000", "bg": _STREAM_LIVE, "accent": "#ffe066"}
 BTN_TRANSPORT = {"fg": _ACCENT, "bg": _PANEL, "accent": _ACCENT}
 
 
+# ---------------------------------------------------------------------------
+# PySide6 GUI port (replaces the Tkinter launch_gui / _style_btn / _card /
+# _vu_meter / show_error block). All non-GUI station logic is untouched.
+# ---------------------------------------------------------------------------
+import math
+import random
+import threading
+import time
+
+from PySide6.QtCore import (
+    QSize, Qt, QTimer, QMetaObject, Q_ARG, Signal, QObject
+)
+from PySide6.QtGui import (
+    QColor, QFont, QPainter, QPen, QBrush, QLinearGradient,
+    QPainterPath, QAction
+)
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QGridLayout, QScrollArea, QFrame, QLabel, QPushButton, QLineEdit,
+    QTextEdit, QListWidget, QCheckBox, QSlider, QFileDialog,
+    QMessageBox, QDialog, QSizePolicy, QSpacerItem
+)
+
+# Marshaling helper: run `fn` on the Qt GUI thread from the station thread.
+def q_app_instance():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    return app
+
+class _Invoker(QObject):
+    run = Signal(object)
+    def __init__(self):
+        super().__init__()
+        self.run.connect(lambda fn: fn())
+
+_invoker = _Invoker()
+
+def gui_call(fn):
+    """Invoke `fn` on the Qt GUI thread, safely from any thread."""
+    _invoker.run.emit(fn)
+
+# ---------------------------------------------------------------------------
+# Colors (kept identical to the Tkinter version so the neon theme survives).
+# ---------------------------------------------------------------------------
+_BG = "#1e1e24"
+_PANEL = "#2a2a33"
+_CARD_BG = "#25252e"
+_CARD_BORDER = "#444455"
+_ACCENT = "#00e5ff"
+_ACCENT_DIM = "#007a99"
+_DJ_PINK = "#ff0066"
+_OK_GREEN = "#0aff7a"
+_WARN_RED = "#ff3333"
+_TEXT = "#f0f0f0"
+_SUBTEXT = "#b0b0c0"
+_METER_BG = "#0d0d0f"
+_METER_OUTLINE = "#444455"
+_LEVEL_LOW = "#2a2a33"
+_LEVEL_MID = _ACCENT
+_LEVEL_HIGH = _DJ_PINK
+_STREAM_LIVE = "#ffd700"
+
+BTN_PRIMARY = {"fg": _TEXT, "bg": _PANEL, "accent": _ACCENT}
+BTN_ACCENT = {"fg": _ACCENT, "bg": _PANEL, "accent": "#00a8cc"}
+BTN_GO = {"fg": "#000000", "bg": _OK_GREEN, "accent": "#66ffb3"}
+BTN_STOP = {"fg": "#ffffff", "bg": _WARN_RED, "accent": "#ff7a7a"}
+BTN_STREAM = {"fg": "#000000", "bg": _OK_GREEN, "accent": "#66ffb3"}
+BTN_STREAM_LIVE = {"fg": "#000000", "bg": _STREAM_LIVE, "accent": "#ffe066"}
+BTN_TRANSPORT = {"fg": _ACCENT, "bg": _PANEL, "accent": _ACCENT}
+
+
+def _qcolor(hexstr, alpha=255):
+    c = QColor(hexstr)
+    c.setAlpha(alpha)
+    return c
+
+
 def _style_btn(btn, preset):
-    """Apply the neon Winamp button look with a hover state.
-
-    `preset` is one of the BTN_* dicts above. Hovering brightens the bg.
-    """
+    """Apply the neon Winamp button look with a hover state (PySide6)."""
     fg = preset["fg"]; bg = preset["bg"]; accent = preset["accent"]
-    btn.config(fg=fg, bg=bg, activeforeground=fg,
-               activebackground=accent, relief="raised", bd=2,
-               highlightthickness=0, font=("Helvetica", 11, "bold"),
-               cursor="hand2", padx=14, pady=6)
-
-    def _enter(_e):
-        btn.config(bg=accent)
-
-    def _leave(_e):
-        btn.config(bg=bg)
-
-    btn.bind("<Enter>", _enter)
-    btn.bind("<Leave>", _leave)
+    btn.setStyleSheet(
+        f"QPushButton {{"
+        f"color: {fg}; background: {bg}; border: 2px solid {_CARD_BORDER};"
+        f"border-radius: 4px; font-weight: bold; font-family: Helvetica;"
+        f"font-size: 11px; padding: 6px 14px; }}"
+        f"QPushButton:hover {{ background: {accent}; border-color: {accent}; }}"
+        f"QPushButton:pressed {{ background: {_ACCENT_DIM}; }}"
+        f"QPushButton:disabled {{ color: #666666; background: #222222; }}"
+        f"QPushButton:disabled:hover {{ background: #222222; border-color: #444455; }}"
+    )
+    btn.setCursor(Qt.PointingHandCursor)
 
 
 def _card(parent, title=None, accent=_ACCENT):
     """A section card: bordered panel with subtle depth and an optional title.
-    Returns the inner body frame to pack content into."""
-    import tkinter as tk
-    from tkinter import ttk
-    # outer frame draws the border; inner frame is the actual card bg
-    outer = tk.Frame(parent, bg=_CARD_BORDER, bd=0)
-    outer.pack(fill=tk.X, expand=True, padx=10, pady=(6, 0))
-    fr = tk.Frame(outer, bg=_CARD_BG, highlightbackground=_CARD_BORDER,
-                  highlightthickness=1, bd=0, relief="flat")
-    fr.pack(fill=tk.X, expand=True, padx=1, pady=1)
+    Returns the inner body QWidget to add content to."""
+    outer = QFrame(parent)
+    outer.setObjectName("cardOuter")
+    outer.setStyleSheet(f"QFrame#cardOuter {{ background: {_CARD_BORDER}; border-radius: 6px; }}")
+    outer_lay = QVBoxLayout(outer)
+    outer_lay.setContentsMargins(1, 1, 1, 1)
+    outer_lay.setSpacing(0)
+
+    fr = QFrame(outer)
+    fr.setObjectName("cardFrame")
+    fr.setStyleSheet(f"QFrame#cardFrame {{ background: {_CARD_BG}; border: 1px solid {_CARD_BORDER}; border-radius: 5px; }}")
+    fr_lay = QVBoxLayout(fr)
+    fr_lay.setContentsMargins(0, 0, 0, 0)
+    fr_lay.setSpacing(4)
+
     if title:
-        bar = tk.Frame(fr, bg=_CARD_BG)
-        bar.pack(fill=tk.X, padx=14, pady=(9, 4))
-        ttk.Label(bar, text=title, font=("Helvetica", 10, "bold"),
-                  foreground=accent, background=_CARD_BG).pack(anchor="w")
-        # thin accent rule under the title
-        rule = tk.Frame(fr, bg=accent, height=2, bd=0)
-        rule.pack(fill=tk.X, padx=14, pady=(0, 6))
-    body = tk.Frame(fr, bg=_CARD_BG)
-    body.pack(fill=tk.X, expand=True, padx=14, pady=(0, 10))
+        bar = QWidget(fr)
+        bar_lay = QVBoxLayout(bar)
+        bar_lay.setContentsMargins(14, 9, 14, 4)
+        bar_lay.setSpacing(0)
+        t = QLabel(title, bar)
+        t.setStyleSheet(f"color: {accent}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
+        bar_lay.addWidget(t)
+        rule = QFrame(fr)
+        rule.setFixedHeight(2)
+        rule.setStyleSheet(f"background: {accent}; border: none;")
+        fr_lay.addWidget(bar)
+        fr_lay.addWidget(rule)
+
+    body = QWidget(fr)
+    body.setStyleSheet("background: transparent;")
+    body_lay = QVBoxLayout(body)
+    body_lay.setContentsMargins(14, 0, 14, 10)
+    body_lay.setSpacing(6)
+    fr_lay.addWidget(body)
+
+    outer_lay.addWidget(fr)
     return body
 
 
-def _vu_meter(parent, label):
-    """A single analog-style VU meter: canvas with a fill bar rising from
-    the bottom, tick marks, a level readout, and a label.
-    Returns a frame whose .canvas/.bar/.text are updated by poll()."""
-    import tkinter as tk
-    frame = tk.Frame(parent, bg=_BG)
-    lbl = tk.Label(frame, text=label, font=("Helvetica", 10, "bold"),
-                   foreground=_SUBTEXT, background=_BG)
-    lbl.pack(pady=(0, 4))
-    canvas = tk.Canvas(frame, width=72, height=70, bg=_METER_BG,
-                       highlightbackground=_METER_OUTLINE, highlightthickness=2,
-                       bd=0, relief="raised")
-    canvas.pack()
-    # outer bezel
-    canvas.create_rectangle(2, 2, 70, 68, outline=_METER_OUTLINE, width=2)
-    # inner face
-    canvas.create_rectangle(6, 6, 66, 64, outline="#333333", width=1)
-    # tick marks at 0, 25, 50, 75, 100 %
-    for i in range(0, 101, 25):
-        y = 64 - i * 0.58
-        canvas.create_line(60, y, 65, y, fill=_ACCENT, width=1)
-    bar = canvas.create_rectangle(10, 64, 62, 64, fill=_ACCENT, outline="")
-    text = canvas.create_text(38, 66, text="—", fill=_TEXT,
-                              font=("Helvetica", 10, "bold"))
-    frame.canvas = canvas
-    frame.bar = bar
-    frame.text = text
-    return frame
+class VUMeter(QWidget):
+    """A single analog-style VU meter: fill bar rising from the bottom,
+    tick marks, a level readout, and a label. Updated by poll()."""
+    def __init__(self, label, parent=None):
+        super().__init__(parent)
+        self.label_text = label
+        self.peak = 0.0
+        self.active = False
+        self.setMinimumSize(72, 90)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+    def set_level(self, peak, active):
+        self.peak = peak
+        self.active = active
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w = self.width()
+        h = self.height()
+        # label
+        p.setPen(_qcolor(_SUBTEXT))
+        f = QFont("Helvetica", 10, QFont.Bold)
+        p.setFont(f)
+        p.drawText(0, 0, w, 18, Qt.AlignHCenter | Qt.AlignTop, self.label_text)
+        # meter face rect
+        mx = (w - 72) // 2
+        my = 22
+        mw = 72
+        mh = 64
+        # background
+        p.fillRect(mx, my, mw, mh, _qcolor(_METER_BG))
+        # bezel
+        p.setPen(QPen(_qcolor(_METER_OUTLINE), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawRect(mx + 2, my + 2, mw - 4, mh - 4)
+        # inner face
+        p.setPen(QPen(_qcolor("#333333"), 1))
+        p.drawRect(mx + 6, my + 6, mw - 12, mh - 12)
+        # tick marks
+        p.setPen(QPen(_qcolor(_ACCENT), 1))
+        for i in range(0, 101, 25):
+            ty = my + 6 + (mh - 12) - i * 0.58
+            p.drawLine(mx + 60, int(ty), mx + 65, int(ty))
+        # fill bar
+        height = int(self.peak * 47) if self.active else 0
+        if height > 0:
+            if self.peak > 0.5:
+                color = _qcolor(_DJ_PINK)
+            elif self.peak > 0.15:
+                color = _qcolor(_ACCENT)
+            else:
+                color = _qcolor("#333333")
+            p.fillRect(mx + 10, my + 51 - height, 52, height, color)
+        # level text
+        p.setPen(_qcolor(_TEXT))
+        f = QFont("Helvetica", 10, QFont.Bold)
+        p.setFont(f)
+        p.drawText(mx + 10, my + 51, 52, 14, Qt.AlignCenter, f"{self.peak * 100:3.0f}%")
+        p.end()
 
 
+class ScopeCanvas(QWidget):
+    """Winamp-style oscilloscope: 60 vertical jumpy lines reacting to mixer peak."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.peak = 0.0
+        self.active = False
+        self.phase = 0.0
+        self.setMinimumHeight(55)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(100)
+        self.listener_count = 0
+
+    def set_peak(self, peak, active):
+        self.peak = peak
+        self.active = active
+        self.update()
+
+    def set_listeners(self, n):
+        self.listener_count = n
+
+    def _tick(self):
+        self.phase += 0.25
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, False)
+        w = self.width()
+        h = self.height()
+        base = h - 5
+        p.fillRect(0, 0, w, h, QColor(0, 0, 0))
+        for i in range(60):
+            x0 = 4 + i * 10
+            if x0 > w:
+                break
+            if self.active:
+                hh = self.peak * 42 * (0.5 + 0.5 * math.sin(self.phase + i * 0.7))
+                hh = max(2, min(hh, 45))
+                if self.peak > 0.15:
+                    col = _ACCENT if self.peak > 0.5 else _DJ_PINK
+                else:
+                    col = "#333333"
+            else:
+                hh = 0
+                col = "#222222"
+            p.setPen(QPen(_qcolor(col), 2))
+            p.drawLine(x0, base, x0, base - int(hh))
+        p.end()
+
+# ===========================================================================
+# launch_gui — PySide6 window (replaces the Tkinter version)
+# ===========================================================================
 def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                news_enabled=False, stream=False, stream_host="localhost",
                stream_port=8000, stream_mount="/station", stream_password="hackme",
                stream_bitrate=128, icecast=False, genre_time=None):
-    """tkinter window: start/stop the station and show now playing."""
-    import tkinter as tk
-    from tkinter import filedialog, ttk
-
-    print(f"launch_gui: starting, music_dir={music_dir}, station={station}", flush=True)
-    # Validate runtime dependencies before opening the window so the user gets
-    # a clear dialog instead of a silent failure or a station that can't speak.
+    """PySide6 window: start/stop the station and show now playing."""
+    # Validate runtime dependencies before opening the window.
     fatal, warnings = check_startup_deps()
     if fatal:
         show_error("Bryce FM — can't start",
@@ -2573,7 +2747,8 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     stream_ok = not any("ffmpeg" in w for w in warnings)
     if warnings:
         print("launch_gui: " + " | ".join(warnings), flush=True)
-    # prefer saved city / music folder over CLI defaults
+
+    # Prefer saved city / music folder over CLI defaults.
     saved = load_config()
     if saved.get("music_dir"):
         music_dir = saved["music_dir"]
@@ -2587,33 +2762,50 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         icecast = bool(saved["icecast"])
     genre_time = load_genre_time() if genre_time is None else dict(genre_time)
 
-    root = tk.Tk()
-    root.title(f"{station} — AI Radio")
-    root.resizable(True, True)
-    root.configure(bg=_BG)
-    wrap_labels = []  # labels whose wraplength tracks the window width
-    font_widgets = []  # (widget, base_font_tuple) -> shrinks/grows with window
-    # top header bar: Winamp-style title bar — station name left, on-air indicator right
-    header = tk.Frame(root, bg=_PANEL, height=60)
-    header.pack(side=tk.TOP, fill=tk.X)
-    header.pack_propagate(False)
-    header_inner = tk.Frame(header, bg=_PANEL)
-    header_inner.pack(fill=tk.BOTH, expand=True, padx=16, pady=10)
-    station_lbl = tk.Label(header_inner, text=station, font=("Helvetica", 24, "bold"),
-              foreground=_ACCENT, background=_PANEL)
-    station_lbl.pack(side=tk.LEFT, anchor="w")
-    font_widgets.append((station_lbl, ("Helvetica", 20, "bold")))
-    tk.Label(header_inner, text="AI Radio Station", font=("Helvetica", 10, "bold"),
-              foreground=_SUBTEXT, background=_PANEL).pack(side=tk.LEFT, anchor="w")
-    # offline indicator dots: ollama / weather / news (green=online, red=offline,
-    # gray=not yet known / disabled), then the on-air indicator far right.
+    # --- QApplication / main window ---
+    app = q_app_instance()
+    app.setApplicationName(station)
+    win = QMainWindow()
+    win.setWindowTitle(f"{station} — AI Radio")
+    win.resize(1150, 700)
+    win.setMinimumSize(900, 560)
+    win.setStyleSheet(f"QMainWindow {{ background: {_BG}; }}")
+
+    central = QWidget(win)
+    central.setStyleSheet(f"background: {_BG};")
+    win.setCentralWidget(central)
+    root_lay = QVBoxLayout(central)
+    root_lay.setContentsMargins(0, 0, 0, 0)
+    root_lay.setSpacing(0)
+
+    # ---- top header bar: Winamp-style title bar ----
+    header = QFrame()
+    header.setFixedHeight(60)
+    header.setStyleSheet(f"background: {_PANEL};")
+    header_lay = QHBoxLayout(header)
+    header_lay.setContentsMargins(16, 10, 16, 10)
+    header_lay.setSpacing(8)
+
+    station_lbl = QLabel(station)
+    station_lbl.setStyleSheet(f"color: {_ACCENT}; background: transparent; font-weight: bold; font-size: 24px; font-family: Helvetica;")
+    station_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    header_lay.addWidget(station_lbl, alignment=Qt.AlignLeft)
+
+    sub_lbl = QLabel("AI Radio Station")
+    sub_lbl.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
+    sub_lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    header_lay.addWidget(sub_lbl, alignment=Qt.AlignLeft)
+
+    header_lay.addStretch(1)
+
+    # Offline indicator dots: ollama / weather / news, then on-air indicator far right.
     status_dots = {}
 
     def _dot(letter, name):
-        lbl = tk.Label(header_inner, text=f"●{letter}", font=("Helvetica", 10, "bold"),
-                       foreground="#666666", background=_PANEL)
-        lbl.pack(side=tk.RIGHT, anchor="e", padx=(8, 0))
-        font_widgets.append((lbl, ("Helvetica", 10, "bold")))
+        lbl = QLabel(f"●{letter}")
+        lbl.setStyleSheet(f"color: #666666; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
+        lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        header_lay.addWidget(lbl)
         status_dots[name] = lbl
         return lbl
 
@@ -2622,30 +2814,66 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         if lbl is None:
             return
         if ok is True:
-            lbl.config(foreground=_OK_GREEN)
+            lbl.setStyleSheet(f"color: {_OK_GREEN}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
         elif ok is False:
-            lbl.config(foreground=_WARN_RED)
+            lbl.setStyleSheet(f"color: {_WARN_RED}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
         else:
-            lbl.config(foreground="#666666")
+            lbl.setStyleSheet(f"color: #666666; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
 
     _dot("N", "news")
     _dot("W", "weather")
     _dot("O", "ollama")
-    air_dot = tk.Label(header_inner, text="● OFF AIR", font=("Helvetica", 14, "bold"),
-                       foreground=_WARN_RED, background=_PANEL)
-    air_dot.pack(side=tk.RIGHT, anchor="e")
-    font_widgets.append((air_dot, ("Helvetica", 12, "bold")))
 
-    # ---- fixed transport strip at the bottom (Winamp-style) ----
-    transport = tk.Frame(root, bg=_PANEL, height=70)
-    transport.pack(side=tk.BOTTOM, fill=tk.X)
-    transport.pack_propagate(False)
+    air_dot = QLabel("● OFF AIR")
+    air_dot.setStyleSheet(f"color: {_WARN_RED}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+    air_dot.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    header_lay.addWidget(air_dot)
 
-    tport_inner = tk.Frame(transport, bg=_PANEL)
-    tport_inner.pack(fill=tk.BOTH, expand=True, padx=16, pady=10)
+    root_lay.addWidget(header)
+
+    # ---- fixed transport strip at the bottom ----
+    transport = QFrame()
+    transport.setFixedHeight(70)
+    transport.setStyleSheet(f"background: {_PANEL};")
+    transport_lay = QHBoxLayout(transport)
+    transport_lay.setContentsMargins(16, 10, 16, 10)
+    transport_lay.setSpacing(6)
+
+    # State holders (mirror the Tkinter version's mutable lists/dicts).
+    state = {"playing": False}
+    music_dir_holder = [music_dir]
+    next_track_holder = ["—"]
+    station_thread = [None]
+    mixer_holder = [None]
+    gui_streamer = [None]
+
+    stop_event = threading.Event()
+    skip_event = threading.Event()
+    pause_event = threading.Event()
+    wake_event = threading.Event()
+
+    # volume control
+    saved_volume = saved.get("volume", 0.8)
+    volume_control = {"value": float(saved_volume)}
+
+    # Track lookup + learning (filled after scan).
+    track_lookup = {}
+    learning = {}
+    tracks = []
+
+    current_track = None  # set by play() via on_started / now-playing updates
+
+    # ------------------------------------------------------------------
+    # Transport button factory
+    # ------------------------------------------------------------------
+    def _transport_btn(text, cmd, preset, width_chars=3):
+        b = QPushButton(text)
+        b.setFixedWidth(40 + width_chars * 7)
+        _style_btn(b, preset)
+        b.clicked.connect(cmd)
+        return b
 
     def toggle_air():
-        # Start / stop the whole broadcast — the heart of the station.
         if state["playing"]:
             stop()
         else:
@@ -2654,14 +2882,16 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
     def toggle_pause():
         if pause_event.is_set():
             pause_event.clear()
-            pause_btn.config(text="Pause")
-            status_var.set("On air")
-            air_dot.config(text="● ON AIR", foreground=air_color())
+            pause_btn.setText("Pause")
+            status_var.setText("On air")
+            air_dot.setText("● ON AIR")
+            air_dot.setStyleSheet(f"color: {air_color()}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
         else:
             pause_event.set()
-            pause_btn.config(text="Resume")
-            status_var.set("Paused")
-            air_dot.config(text="● PAUSED", foreground=_DJ_PINK)
+            pause_btn.setText("Resume")
+            status_var.setText("Paused")
+            air_dot.setText("● PAUSED")
+            air_dot.setStyleSheet(f"color: {_DJ_PINK}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
 
     def start():
         if state["playing"]:
@@ -2672,32 +2902,27 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             stop_event.clear()
             skip_event.clear()
             pause_event.clear()
-            status_var.set("Curating…")
-            track_var.set("starting…")
-            air_dot.config(text="● ON AIR", foreground=air_color())
-            air_btn.config(state="normal", text="● ON AIR", foreground=_OK_GREEN)
-            skip_btn.config(state="normal")
-            pause_btn.config(state="normal")
-            volume_scale.config(state="normal")
+            status_var.setText("Curating…")
+            track_var.setText("starting…")
+            air_dot.setText("● ON AIR")
+            air_dot.setStyleSheet(f"color: {air_color()}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+            air_btn.setText("● ON AIR")
+            air_btn.setStyleSheet(_btn_stylesheet(BTN_GO))
+            skip_btn.setEnabled(True)
+            pause_btn.setEnabled(True)
+            volume_scale.setEnabled(True)
             print("GUI: launching station thread", flush=True)
-            station_thread[0] = threading.Thread(target=_run, args=(music_dir[0], station, model,
-                                                                    city_var.get, news_url, hours,
-                                                                    device, stop_event, skip_event,
-                                                                    pause_event, volume_control,
-                                                                    wake_event, show_weather,
-                                                                    show_headlines,
-                                                                    stream_var.get(),
-                                                                    stream_host_var.get(),
-                                                                    stream_port_var.get(),
-                                                                    stream_mount_var.get(),
-                                                                    stream_pass_var.get(),
-                                                                    stream_bitrate_var.get(),
-                                                                    icecast_var.get(),
-                                                                    gui_streamer[0],
-                                                                    genre_time,
-                                                                    write_tags_var.get(),
-                                                                    same_genre_var.get()),
-                                                 daemon=True)
+            station_thread[0] = threading.Thread(target=_run, args=(
+                music_dir_holder[0], station, model, city_var.text(), news_url, hours,
+                device, stop_event, skip_event, pause_event, volume_control,
+                wake_event, show_weather, show_headlines,
+                stream_var.isChecked(),
+                stream_host_var.text(), stream_port_var.text(),
+                stream_mount_var.text(), stream_pass_var.text(),
+                stream_bitrate_var.text(), icecast_var.isChecked(),
+                gui_streamer[0], genre_time,
+                write_tags_var.isChecked(), same_genre_var.isChecked(),
+            ), daemon=True)
             station_thread[0].start()
         except RuntimeError as e:
             print(f"GUI start error: {e}", flush=True)
@@ -2710,20 +2935,22 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         stop_event.set()
         pause_event.clear()
         state["playing"] = False
-        status_var.set("Off air")
-        air_dot.config(text="● OFF AIR", foreground=_WARN_RED)
-        track_var.set("—")
-        info_var.set("")
-        air_btn.config(state="normal", text="● OFF AIR", foreground=_WARN_RED)
-        skip_btn.config(state="disabled")
-        pause_btn.config(state="disabled", text="Pause")
-        volume_scale.config(state="disabled")
+        status_var.setText("Off air")
+        air_dot.setText("● OFF AIR")
+        air_dot.setStyleSheet(f"color: {_WARN_RED}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+        track_var.setText("—")
+        info_var.setText("")
+        air_btn.setText("● OFF AIR")
+        air_btn.setStyleSheet(_btn_stylesheet(BTN_GO))
+        skip_btn.setEnabled(False)
+        pause_btn.setEnabled(False)
+        pause_btn.setText("Pause")
+        volume_scale.setEnabled(False)
 
     def skip():
         skip_event.set()
 
     def ban_track():
-        """Ban the current (or next queued) track so it never plays again."""
         name = current_track or (next_track_holder[0] if next_track_holder[0] != "—" else None)
         if not name:
             return
@@ -2731,446 +2958,393 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         banned.add(name)
         learning["banned"] = sorted(banned)
         save_learning(learning)
-        info_var.set(f"banned: {name}")
+        info_var.setText(f"banned: {name}")
         print(f"banned {name}", flush=True)
-        skip()  # move on to the next track
+        skip()
 
     def on_volume(val):
         volume_control["value"] = float(val) / 100.0
-        save_config({"city": city_var.get(), "music_dir": music_dir[0],
+        save_config({"city": city_var.text(), "music_dir": music_dir_holder[0],
                      "volume": volume_control["value"]})
 
-    def _noop():
-        pass
+    def air_color():
+        return _OK_GREEN if news_var.isChecked() else _ACCENT
 
-    # Transport strip: grouped controls with clear visual hierarchy.
-    # Left group: transport (prev/play/pause/stop/skip/ban).
-    # Center: volume. Right: time + main ON AIR toggle.
+    def _btn_stylesheet(preset):
+        fg = preset["fg"]; bg = preset["bg"]; accent = preset["accent"]
+        return (f"QPushButton {{ color: {fg}; background: {bg}; "
+                f"border: 2px solid {_CARD_BORDER}; border-radius: 4px; "
+                f"font-weight: bold; font-family: Helvetica; font-size: 11px; "
+                f"padding: 6px 14px; }}"
+                f"QPushButton:hover {{ background: {accent}; border-color: {accent}; }}"
+                f"QPushButton:pressed {{ background: {_ACCENT_DIM}; }}")
 
-    def _transport_btn(text, cmd, preset, width=3):
-        b = tk.Button(tport_inner, text=text, command=cmd, width=width,
-                      foreground=preset["fg"], background=preset["bg"])
-        _style_btn(b, preset)
-        return b
+    # Left group: transport
+    prev_btn = _transport_btn("⏮", lambda: None, BTN_TRANSPORT, 3)
+    prev_btn.setEnabled(False)
+    transport_lay.addWidget(prev_btn)
 
-    prev_btn = _transport_btn("⏮", _noop, BTN_TRANSPORT)
-    prev_btn.pack(side=tk.LEFT, padx=3)
+    play_pause_btn = _transport_btn("▶ Play", toggle_air, BTN_GO, 7)
+    transport_lay.addWidget(play_pause_btn)
 
-    play_pause_btn = _transport_btn("▶ Play", toggle_air, BTN_GO, width=7)
-    play_pause_btn.pack(side=tk.LEFT, padx=3)
+    pause_btn = _transport_btn("⏸ Pause", toggle_pause, BTN_TRANSPORT, 3)
+    pause_btn.setEnabled(False)
+    transport_lay.addWidget(pause_btn)
 
-    pause_btn = _transport_btn("⏸ Pause", toggle_pause, BTN_TRANSPORT)
-    pause_btn.pack(side=tk.LEFT, padx=3)
+    stop_btn_t = _transport_btn("⏹ Stop", stop, BTN_STOP, 3)
+    transport_lay.addWidget(stop_btn_t)
 
-    stop_btn_t = _transport_btn("⏹ Stop", stop, BTN_STOP)
-    stop_btn_t.pack(side=tk.LEFT, padx=3)
+    skip_btn = _transport_btn("⏭ Skip", skip, BTN_TRANSPORT, 3)
+    skip_btn.setEnabled(False)
+    transport_lay.addWidget(skip_btn)
 
-    skip_btn = _transport_btn("⏭ Skip", skip, BTN_TRANSPORT)
-    skip_btn.pack(side=tk.LEFT, padx=3)
+    ban_btn = _transport_btn("🚫 Ban", ban_track, BTN_TRANSPORT, 3)
+    transport_lay.addWidget(ban_btn)
 
-    ban_btn = _transport_btn("🚫 Ban", ban_track, BTN_TRANSPORT)
-    ban_btn.pack(side=tk.LEFT, padx=3)
+    transport_lay.addSpacing(18)
 
-    # Volume — centered between transport and time.
-    ttk.Label(tport_inner, text="Vol", foreground=_SUBTEXT, background=_PANEL,
-              font=("Helvetica", 10, "bold")).pack(side=tk.LEFT, padx=(18, 4))
-    volume_scale = ttk.Scale(tport_inner, from_=0, to=100, value=int(saved.get("volume", 0.8) * 100),
-                             orient=tk.HORIZONTAL, command=on_volume, length=160)
-    volume_scale.pack(side=tk.LEFT, padx=4)
+    # Volume
+    vol_lbl = QLabel("Vol")
+    vol_lbl.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
+    transport_lay.addWidget(vol_lbl)
 
-    time_var = tk.StringVar(value="0:00 / 0:00")
-    time_lbl = tk.Label(tport_inner, textvariable=time_var, font=("Helvetica", 10, "bold"),
-              foreground=_TEXT, background=_PANEL)
-    time_lbl.pack(side=tk.RIGHT, padx=12)
-    font_widgets.append((time_lbl, ("Helvetica", 10, "bold")))
+    volume_scale = QSlider(Qt.Horizontal)
+    volume_scale.setRange(0, 100)
+    volume_scale.setValue(int(saved.get("volume", 0.8) * 100))
+    volume_scale.setFixedWidth(160)
+    volume_scale.setEnabled(False)
+    volume_scale.valueChanged.connect(on_volume)
+    volume_scale.setStyleSheet(f"""
+        QSlider::groove:horizontal {{ background: #444455; height: 6px; border-radius: 3px; }}
+        QSlider::handle:horizontal {{ background: {_ACCENT}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}
+        QSlider::sub-page:horizontal {{ background: {_ACCENT}; border-radius: 3px; }}
+    """)
+    transport_lay.addWidget(volume_scale)
 
-    air_btn = _transport_btn("● OFF AIR", toggle_air, BTN_GO, width=10)
-    air_btn.pack(side=tk.RIGHT, padx=8)
+    transport_lay.addStretch(1)
 
-    tracked = []        # [widget, base_font] — main-panel fonts shrink/grow with window
+    # Time
+    time_var = QLabel("0:00 / 0:00")
+    time_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-weight: bold; font-size: 10px; font-family: Helvetica;")
+    transport_lay.addWidget(time_var)
+
+    air_btn = _transport_btn("● OFF AIR", toggle_air, BTN_GO, 10)
+    transport_lay.addWidget(air_btn)
+
+    root_lay.addWidget(transport)
+
+    # ------------------------------------------------------------------
+    # Scrollable main content area
+    # ------------------------------------------------------------------
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setStyleSheet(f"QScrollArea {{ background: {_BG}; border: none; }}")
+    scroll.setFrameShape(QFrame.NoFrame)
+    root_lay.addWidget(scroll, stretch=1)
+
+    content = QWidget()
+    content.setStyleSheet(f"background: {_BG};")
+    content_lay = QVBoxLayout(content)
+    content_lay.setContentsMargins(10, 6, 10, 6)
+    content_lay.setSpacing(8)
+    scroll.setWidget(content)
+
+    tracked = []       # [(widget, base_point_size)] for font scaling
+    wrap_labels = []   # labels whose width tracks the window
     last_size = [0, 0]
-    ref_width = [980]   # width at which base font sizes were chosen
-    ref_height = [700]  # height the base content needs to fit without scrolling
+    ref_width = [980]
+    ref_height = [700]
 
-    # ---------------- layout: single scrollable Winamp column ----------------
-    main_outer = tk.Frame(root, bg=_BG)
-    main_outer.pack(fill=tk.BOTH, expand=True)
-
-    canvas = tk.Canvas(main_outer, bg=_BG, highlightthickness=0)
-    scrollbar = ttk.Scrollbar(main_outer, orient="vertical", command=canvas.yview)
-    content = tk.Frame(canvas, bg=_BG)
-    content.bind(
-        "<Configure>",
-        lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
-    )
-    content_win = canvas.create_window((0, 0), window=content, anchor="nw")
-    canvas.configure(yscrollcommand=scrollbar.set)
-    canvas.pack(side="left", fill="both", expand=True)
-    scrollbar.pack(side="right", fill="y")
-
-    def scale_content(_e=None):
-        # Shrink fonts with the window so the whole UI still fits smaller,
-        # with the scrollbar as the last resort when content overflows.
-        # Scale is driven by the tighter of width/height so shrinking either
-        # dimension makes everything smaller. Padding/dimensions are left
-        # alone so the layout stays stable.
-        try:
-            w = canvas.winfo_width()
-            h = canvas.winfo_height()
-        except tk.TclError:
-            return
+    def scale_content():
+        v = scroll.viewport()
+        w = v.width()
+        h = v.height()
         if w <= 1 or h <= 1:
             return
         if w == last_size[0] and h == last_size[1]:
             return
         last_size[0], last_size[1] = w, h
         scale = max(0.5, min(2.5, min(w / ref_width[0], h / ref_height[0])))
-        for widget, base_font in tracked:
+        for widget, base_size in tracked:
             try:
-                if base_font:
-                    name, size, *rest = base_font
-                    widget.config(font=(name, max(7, int(size * scale))) + tuple(rest))
-            except tk.TclError:
+                f = widget.font()
+                f.setPointSizeF(max(7, base_size * scale))
+                widget.setFont(f)
+            except Exception:
                 pass
-        # reflow wrapped labels to the narrower window width
-        try:
-            wr = max(180, w - 30)
-        except TypeError:
-            wr = 460
+        wr = max(180, w - 30)
         for lbl in wrap_labels:
-            try:
-                lbl.config(wraplength=wr)
-            except tk.TclError:
-                pass
-
-    def on_canvas_config(event):
-        # stretch the inner content frame to canvas width so labels wrap
-        # narrower as the window shrinks (everything fits, smaller)
-        try:
-            canvas.itemconfig(content_win, width=event.width)
-        except tk.TclError:
-            pass
-        # scale_content() guards against redundant work via last_size
-        scale_content()
-
-    canvas.bind("<Configure>", on_canvas_config)
-
-    def _on_mousewheel(event):
-        canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-    canvas.bind_all("<MouseWheel>", _on_mousewheel)
-    canvas.bind_all("<Button-4>", lambda e: canvas.yview_scroll(-1, "units"))
-    canvas.bind_all("<Button-5>", lambda e: canvas.yview_scroll(1, "units"))
+            lbl.setFixedWidth(wr)
 
     def section(title):
-        # a labeled content section inside the scrollable main panel, rendered as a card
         return _card(content, title)
 
-    stop_event = threading.Event()
-    skip_event = threading.Event()
-    pause_event = threading.Event()
-    wake_event = threading.Event()      # set when the city changes → re-fetch weather now
-    saved_volume = saved.get("volume", 0.8)
-    volume_control = {"value": float(saved_volume)}
-    state = {"playing": False}
+    scroll.viewport().installEventFilter(win)
+    def _viewport_resize(evt):
+        scale_content()
+        return False
+    # Use a timer-driven resize check instead of event filter complexity.
+    resize_timer = QTimer(win)
+    resize_timer.timeout.connect(scale_content)
+    resize_timer.start(200)
+    win.resizeEvent = lambda e: (resize_timer.start(200), QMainWindow.resizeEvent(win, e))
 
-    music_dir = [music_dir]
-    next_track_holder = ["—"]  # updated by run_station each pass
-    station_thread = [None]  # the running run_station thread, so we can restart it
+    # ===== Hero: Now playing =====
+    hero = QFrame()
+    hero.setStyleSheet(f"background: {_METER_BG}; border: 2px solid {_ACCENT}; border-radius: 6px;")
+    hero_lay = QVBoxLayout(hero)
+    hero_lay.setContentsMargins(0, 0, 0, 0)
+    hero_lay.setSpacing(2)
+    content_lay.addWidget(hero)
 
-    print(f"launch_gui: scanning {music_dir[0]}", flush=True)
-    try:
-        tracks = scan(music_dir[0])
-    except (OSError, sf.LibsndfileError, json.JSONDecodeError) as e:
-        print(f"launch_gui: scan failed: {e}", flush=True)
-        import traceback
-        traceback.print_exc()
-        tracks = []
-    print(f"launch_gui: scanned {len(tracks)} tracks", flush=True)
-    track_lookup = {t["name"]: t for t in tracks}
-    try:
-        learning = load_learning()
-    except (OSError, json.JSONDecodeError):
-        learning = {}
+    brand_lbl = QLabel(station.upper())
+    brand_lbl.setStyleSheet(f"color: {_ACCENT}; background: transparent; font-weight: bold; font-size: 11px; font-family: Helvetica;")
+    brand_lbl.setAlignment(Qt.AlignCenter)
+    hero_lay.addWidget(brand_lbl)
 
-    info_var = tk.StringVar(value=f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
+    status_var = QLabel("Off air")
+    status_var.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-weight: bold; font-size: 11px; font-family: Helvetica;")
+    status_var.setAlignment(Qt.AlignCenter)
+    hero_lay.addWidget(status_var)
 
-    # ---- Hero: Now playing — big centered track display (Winamp centerpiece) ----
-    hero = tk.Frame(content, bg=_METER_BG, highlightbackground=_ACCENT,
-                    highlightthickness=2, bd=0, relief="raised")
-    hero.pack(fill=tk.X, expand=True, padx=10, pady=(6, 0))
+    track_var = QLabel("—")
+    track_var.setStyleSheet(f"color: {_ACCENT}; background: transparent; font-weight: bold; font-size: 30px; font-family: Helvetica;")
+    track_var.setAlignment(Qt.AlignCenter)
+    track_var.setWordWrap(True)
+    wrap_labels.append(track_var)
+    tracked.append((track_var, 30.0))
+    hero_lay.addWidget(track_var)
 
-    brand_lbl = tk.Label(hero, text=station.upper(), font=("Helvetica", 11, "bold"),
-          foreground=_ACCENT, background=_METER_BG)
-    brand_lbl.pack(anchor="center", pady=(8, 2))
-    font_widgets.append((brand_lbl, ("Helvetica", 11, "bold")))
+    info_var = QLabel("")
+    info_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+    info_var.setAlignment(Qt.AlignCenter)
+    info_var.setWordWrap(True)
+    wrap_labels.append(info_var)
+    tracked.append((info_var, 14.0))
+    hero_lay.addWidget(info_var)
 
-    status_var = tk.StringVar(value="Off air")
-    status_lbl = tk.Label(hero, textvariable=status_var, font=("Helvetica", 11, "bold"),
-          foreground=_SUBTEXT, background=_METER_BG)
-    status_lbl.pack(anchor="center", pady=(0, 4))
-    font_widgets.append((status_lbl, ("Helvetica", 11, "bold")))
+    prompt_var = QLabel("")
+    prompt_var.setStyleSheet(f"color: {_DJ_PINK}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+    prompt_var.setAlignment(Qt.AlignCenter)
+    prompt_var.setWordWrap(True)
+    wrap_labels.append(prompt_var)
+    tracked.append((prompt_var, 12.0))
+    hero_lay.addWidget(prompt_var)
 
-    track_var = tk.StringVar(value="—")
-    track_lbl = tk.Label(hero, textvariable=track_var, font=("Helvetica", 30, "bold"),
-          foreground=_ACCENT, background=_METER_BG, wraplength=820,
-          justify="center")
-    track_lbl.pack(anchor="center", pady=(0, 1))
-    wrap_labels.append(track_lbl)
-    font_widgets.append((track_lbl, ("Helvetica", 30, "bold")))
+    next_track_var = QLabel("—")
+    next_track_var.setStyleSheet(f"color: {_ACCENT}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+    next_track_var.setAlignment(Qt.AlignCenter)
+    next_track_var.setWordWrap(True)
+    wrap_labels.append(next_track_var)
+    tracked.append((next_track_var, 14.0))
+    content_lay.addWidget(next_track_var)
 
-    info_lbl = tk.Label(hero, textvariable=info_var, font=("Helvetica", 14, "bold"),
-          foreground=_TEXT, background=_METER_BG, wraplength=820,
-          justify="center")
-    info_lbl.pack(anchor="center", pady=(0, 1))
-    wrap_labels.append(info_lbl)
-    font_widgets.append((info_lbl, ("Helvetica", 14, "bold")))
+    # ===== Visualizer / scope =====
+    vis = ScopeCanvas()
+    vis.setFixedHeight(55)
+    vis.setStyleSheet(f"border: 1px solid {_METER_OUTLINE}; border-radius: 3px; background: #000000;")
+    content_lay.addWidget(vis)
 
-    prompt_var = tk.StringVar(value="")
-    prompt_lbl = tk.Label(hero, textvariable=prompt_var, font=("Helvetica", 14, "bold"),
-          foreground=_DJ_PINK, background=_METER_BG, wraplength=820,
-          justify="center")
-    prompt_lbl.pack(anchor="center", pady=(6, 8))
-    wrap_labels.append(prompt_lbl)
-    font_widgets.append((prompt_lbl, ("Helvetica", 12, "bold")))
-
-    # Up next — small centered readout below the hero
-    next_track_var = tk.StringVar(value="—")
-    next_track_lbl = tk.Label(content, textvariable=next_track_var, font=("Helvetica", 14, "bold"),
-          foreground=_ACCENT, background=_METER_BG, wraplength=820,
-          justify="center")
-    next_track_lbl.pack(anchor="center", pady=(6, 2))
-    wrap_labels.append(next_track_lbl)
-    font_widgets.append((next_track_lbl, ("Helvetica", 12, "bold")))
-
-    # ---- Visualizer / scope canvas (Winamp classic) ----
-    vis_canvas = tk.Canvas(content, width=640, height=55, bg="#000000",
-                           highlightbackground=_METER_OUTLINE, highlightthickness=1,
-                           bd=0, relief="raised")
-    vis_canvas.pack(fill=tk.X, padx=8, pady=(3, 1))
-    vis_lines = []
-    for i in range(60):
-        x0 = 4 + i * 10
-        line = vis_canvas.create_line(x0, 50, x0, 50, fill=_ACCENT, width=2)
-        vis_lines.append(line)
-    vis_phase = [0.0]
-
-    def _tick_vis():
-        # Animated scope: jumpy vertical lines that react to the mixer peak.
-        try:
-            mixer = mixer_holder[0]
-            peak = mixer.peak_level if mixer is not None else 0.0
-        except IndexError:
-            peak = 0.0
-        import math
-        active = not (mixer is None or mixer.paused) if mixer is not None else False
-        s = gui_streamer[0]
-        stream_listeners_var.set(f"listeners: {s.listener_count}" if s is not None else "listeners: 0")
-        vis_phase[0] += 0.25
-        for i, line in enumerate(vis_lines):
-            if active:
-                h = peak * 42 * (0.5 + 0.5 * math.sin(vis_phase[0] + i * 0.7))
-                h = max(2, min(h, 45))
-                vis_canvas.coords(line, 4 + i * 10, 50 - h, 4 + i * 10, 50)
-                vis_canvas.itemconfig(line, fill=_ACCENT if peak > 0.15 else _DJ_PINK if peak > 0.5 else "#333333")
-            else:
-                vis_canvas.coords(line, 4 + i * 10, 50, 4 + i * 10, 50)
-                vis_canvas.itemconfig(line, fill="#222222")
-        root.after(100, _tick_vis)
-
-    root.after(300, _tick_vis)
-
-    # ---- Playlist: track list with current-track highlight ----
-    tk.StringVar(value="")
-    playlist = tk.Listbox(content, height=6, bg="#1a1a1a", foreground=_TEXT,
-                          selectbackground=_ACCENT, selectforeground="#000000",
-                          font=("Helvetica", 9), highlightthickness=0,
-                          borderwidth=0, activestyle="none")
-    playlist.pack(fill=tk.BOTH, expand=True, padx=8, pady=(2, 1))
-    for t in tracks:
-        playlist.insert(tk.END, t.get("name", "—"))
+    # ===== Playlist =====
+    playlist = QListWidget()
+    playlist.setFixedHeight(150)
+    playlist.setStyleSheet(f"""
+        QListWidget {{ background: #1a1a1a; color: {_TEXT}; border: none; outline: none; font-family: Helvetica; font-size: 9px; }}
+        QListWidget::item:selected {{ background: {_ACCENT}; color: #000000; }}
+    """)
+    content_lay.addWidget(playlist)
 
     def _highlight_playlist():
-        # Highlight the currently playing track in the playlist.
         try:
             name = current_track
         except NameError:
             name = None
-        try:
-            idx = None
-            if name:
-                names = playlist.get(0, tk.END)
-                for i, n in enumerate(names):
-                    if n == name:
-                        idx = i
-                        break
-            playlist.selection_clear(0, tk.END)
-            if idx is not None:
-                playlist.selection_set(idx)
-                playlist.see(idx)
-        except tk.TclError:
-            pass
-        root.after(1000, _highlight_playlist)
+        idx = None
+        if name:
+            for i in range(playlist.count()):
+                if playlist.item(i).text() == name:
+                    idx = i
+                    break
+        playlist.clearSelection()
+        if idx is not None:
+            playlist.item(idx).setSelected(True)
+            playlist.scrollToItem(playlist.item(idx))
 
-    root.after(1000, _highlight_playlist)
+    highlight_timer = QTimer(win)
+    highlight_timer.timeout.connect(_highlight_playlist)
+    highlight_timer.start(1000)
 
-    # ---- Library card: music folder + city (top of content) ----
-    lib_card = _card(content, "Library")
-    folder_var = tk.StringVar(value=str(music_dir[0]))
-    folder_entry = ttk.Entry(lib_card, textvariable=folder_var, width=28)
-    folder_entry.pack(fill=tk.X, pady=(0, 1))
+    # ===== Library card =====
+    lib_card = section("Library")
+    folder_var = QLineEdit(str(music_dir_holder[0]))
+    folder_var.setFixedWidth(340)
+    lib_card.layout().addWidget(folder_var)
 
     def switch_folder():
-        chosen = filedialog.askdirectory(title="Choose music folder",
-                                         initialdir=folder_var.get() or str(Path.home()))
+        chosen = QFileDialog.getExistingDirectory(win, "Choose music folder",
+                                                  folder_var.text() or str(Path.home()))
         if not chosen:
             return
-        music_dir[0] = chosen
-        folder_var.set(chosen)
-        info_var.set("scanning…")
+        music_dir_holder[0] = chosen
+        folder_var.setText(chosen)
+        info_var.setText("scanning…")
+
         def _do_switch():
             nonlocal tracks, track_lookup
             try:
                 new_tracks = scan(chosen)
             except (OSError, sf.LibsndfileError, json.JSONDecodeError) as e:
                 msg = f"could not scan: {e}"
-                root.after(0, lambda: (
-                    track_var.set("—"),
-                    info_var.set(msg),
-                    folder_var.set(str(music_dir[0])),
+                gui_call(lambda: (
+                    track_var.setText("—"),
+                    info_var.setText(msg),
+                    folder_var.setText(str(music_dir_holder[0])),
                 ))
                 return
             tracks = new_tracks
             track_lookup = {t["name"]: t for t in tracks}
-            def _apply_switch():
-                info_var.set(f"{len(new_tracks)} tracks loaded" if new_tracks else "no audio files found")
-                # refresh the playlist listbox to show the new folder's tracks
-                playlist.delete(0, tk.END)
-                for t in tracks:
-                    playlist.insert(tk.END, t.get("name", "—"))
-                playlist.selection_clear(0, tk.END)
-                save_config({"city": city_var.get(), "music_dir": music_dir[0]})
 
-            root.after(0, _apply_switch)
-            # Change the music type live: restart the station (local + Icecast
-            # stream) with the new folder so the new music plays without closing
-            # the app or restarting the broadcast manually.
+            def _apply_switch():
+                info_var.setText(f"{len(new_tracks)} tracks loaded" if new_tracks else "no audio files found")
+                playlist.clear()
+                for t in tracks:
+                    playlist.addItem(t.get("name", "—"))
+                playlist.clearSelection()
+                save_config({"city": city_var.text(), "music_dir": music_dir_holder[0]})
+            gui_call(_apply_switch)
             if state["playing"]:
-                _restart_with(music_dir[0])
+                _restart_with(music_dir_holder[0])
+
         threading.Thread(target=_do_switch, daemon=True).start()
 
-    switch_btn = tk.Button(lib_card, text="Switch music folder", command=switch_folder,
-                           foreground=_TEXT, background=_PANEL)
+    switch_btn = QPushButton("Switch music folder")
     _style_btn(switch_btn, BTN_ACCENT)
-    switch_btn.pack(fill=tk.X, pady=(0, 3))
-    ttk.Label(lib_card, text="music folder", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 3), anchor="w")
+    switch_btn.clicked.connect(switch_folder)
+    lib_card.layout().addWidget(switch_btn)
 
-    city_var = tk.StringVar(value=city)
-    city_entry = ttk.Entry(lib_card, textvariable=city_var, width=28)
-    city_entry.pack(fill=tk.X, pady=(0, 1))
-    ttk.Label(lib_card, text="city (weather)", font=("Helvetica", 8),
-              foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 4), anchor="w")
+    ttk_lbl = QLabel("music folder")
+    ttk_lbl.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+    lib_card.layout().addWidget(ttk_lbl)
 
-    weather_var = tk.StringVar(value="—")
-    weather_lbl = tk.Label(lib_card, textvariable=weather_var, font=("Helvetica", 13, "bold"),
-              foreground=_TEXT, background=_CARD_BG)
-    weather_lbl.pack(anchor="w", pady=(0, 5))
+    city_var = QLineEdit(city)
+    city_var.setFixedWidth(340)
+    lib_card.layout().addWidget(city_var)
 
-    headlines_var = tk.StringVar(value="")
-    news_var = tk.BooleanVar(value=news_enabled)
+    city_lbl2 = QLabel("city (weather)")
+    city_lbl2.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+    lib_card.layout().addWidget(city_lbl2)
 
-    def air_color():
-        # On-air dot: green when news is on, cyan when news is off, red when off.
-        return _OK_GREEN if news_var.get() else _ACCENT
+    weather_var = QLabel("—")
+    weather_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-weight: bold; font-size: 13px; font-family: Helvetica;")
+    lib_card.layout().addWidget(weather_var)
+
+    headlines_var = QLabel("")
+    headlines_var.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    headlines_var.setWordWrap(True)
+    wrap_labels.append(headlines_var)
+    tracked.append((headlines_var, 9.0))
+    lib_card.layout().addWidget(headlines_var)
+
+    news_var = QCheckBox("Play news headlines")
+    news_var.setChecked(news_enabled)
+    news_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    lib_card.layout().addWidget(news_var)
 
     def on_news_toggle():
-        save_config({"city": city_var.get(), "music_dir": music_dir[0],
+        save_config({"city": city_var.text(), "music_dir": music_dir_holder[0],
                      "volume": volume_control["value"],
-                     "news_enabled": news_var.get()})
-        # Reflect the news toggle live on the on-air indicator.
+                     "news_enabled": news_var.isChecked()})
         if state["playing"]:
-            air_dot.config(text="● ON AIR", foreground=air_color())
+            air_dot.setText("● ON AIR")
+            air_dot.setStyleSheet(f"color: {air_color()}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")
+    news_var.stateChanged.connect(lambda _: on_news_toggle())
 
-    broadcast_card = _card(content, "Broadcast")
-    headlines_lbl = tk.Label(broadcast_card, textvariable=headlines_var, font=("Helvetica", 9),
-              foreground=_SUBTEXT, background=_CARD_BG, wraplength=860,
-              justify="left")
-    headlines_lbl.pack(pady=(0, 4), anchor="w", fill=tk.X)
-    wrap_labels.append(headlines_lbl)
-    font_widgets.append((headlines_lbl, ("Helvetica", 9)))
-    ttk.Checkbutton(broadcast_card, text="Play news headlines", variable=news_var,
-                    command=on_news_toggle).pack(anchor="w", pady=(0, 4))
+    # ===== Broadcast card =====
+    broadcast_card = section("Broadcast")
 
-    # ---- chat with the DJ: listener types a request/message, DJ responds ----
-    last_request_var = tk.StringVar(value="Last request: —")
-    request_var = tk.StringVar(value="")
+    def _hl_text(hs):
+        return " | ".join(hs) if hs else ""
+    headlines_var.setText(_hl_text([]))
+
+    # ===== Chat with the DJ =====
+    last_request_var = QLabel("Last request: —")
+    last_request_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-style: italic; font-size: 9px; font-family: Helvetica;")
+    last_request_var.setAlignment(Qt.AlignCenter)
+    last_request_var.setWordWrap(True)
+    wrap_labels.append(last_request_var)
+    tracked.append((last_request_var, 9.0))
+
+    request_var = QLineEdit("")
+    request_var.setPlaceholderText("Type an artist or track…")
 
     def append_chat(who, text):
-        chat_txt.configure(state="normal")
-        chat_txt.insert("end", f"{who}: {text}\n\n")
-        chat_txt.configure(state="disabled")
-        chat_txt.see("end")
+        chat_txt.append(f"{who}: {text}\n")
 
     def on_chat_send():
-        text = request_var.get().strip()
+        text = request_var.text().strip()
         if not text:
             return
         append_chat("You", text)
         set_request(text)
-        last_request_var.set("Last request: " + text)
-        request_var.set("")
-        # Chatting is purely conversational — it does NOT interrupt the music.
-        # run_station only calls take_request() once per pass, so the request is
-        # picked up on the next track, mid-playback at worst.
-        # Get the DJ's spoken confirmation from the local ollama LLM (nothing
-        # leaves the machine), then append it to the chat so the listener hears
-        # back that the request is being handled.
+        last_request_var.setText("Last request: " + text)
+        request_var.clear()
+
         def _reply():
             try:
                 reply = dj_chat(text, station, model, tracks=tracks, learning=learning)
             except (OSError, json.JSONDecodeError) as e:
                 print(f"chat reply error: {e}", flush=True)
                 reply = f"You got it — I'll get that on the air next on {station}."
-            root.after(0, lambda: append_chat("DJ", reply))
+            gui_call(lambda: append_chat("DJ", reply))
+
         threading.Thread(target=_reply, daemon=True).start()
 
     chat_card = section("Chat with the DJ")
-    chat_frame = tk.Frame(chat_card, bg=_CARD_BG)
-    chat_frame.pack(fill=tk.BOTH, expand=True, padx=0, pady=0)
-    chat_txt = tk.Text(chat_frame, height=4, wrap="word",
-                       background="#1a1a1a", foreground=_TEXT,
-                       insertbackground=_ACCENT, relief="flat",
-                       padx=8, pady=6)
-    chat_scroll = ttk.Scrollbar(chat_frame, command=chat_txt.yview)
-    chat_txt.configure(yscrollcommand=chat_scroll.set)
-    chat_txt.pack(side="left", fill=tk.BOTH, expand=True)
-    chat_scroll.pack(side="right", fill="y")
-    chat_txt.configure(state="disabled")
+    chat_frame = QWidget(chat_card)
+    chat_frame.setStyleSheet(f"background: {_CARD_BG}; border-radius: 4px;")
+    chat_lay = QVBoxLayout(chat_frame)
+    chat_lay.setContentsMargins(0, 0, 0, 0)
+    chat_lay.setSpacing(0)
+    chat_card.layout().addWidget(chat_frame)
+
+    chat_txt = QTextEdit()
+    chat_txt.setFixedHeight(90)
+    chat_txt.setReadOnly(True)
+    chat_txt.setStyleSheet(f"""
+        QTextEdit {{ background: #1a1a1a; color: {_TEXT}; border: none;
+                     font-family: Helvetica; font-size: 10px; }}
+    """)
+    chat_lay.addWidget(chat_txt)
+
     append_chat("DJ", f"Hey, I'm your DJ on {station}. Send me a request — an artist or track you'd like to hear next.")
 
-    req_row = tk.Frame(chat_card, bg=_CARD_BG)
-    req_row.pack(fill=tk.X, expand=True, padx=0, pady=(0, 4))
-    ttk.Entry(req_row, textvariable=request_var, width=50).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-    send_btn = tk.Button(req_row, text="Send", command=on_chat_send,
-                         foreground=_TEXT, background=_PANEL)
+    req_row = QWidget()
+    req_row.setStyleSheet(f"background: {_CARD_BG};")
+    req_lay = QHBoxLayout(req_row)
+    req_lay.setContentsMargins(0, 0, 0, 0)
+    req_lay.setSpacing(4)
+    request_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 4px; font-family: Helvetica; font-size: 10px;")
+    req_lay.addWidget(request_var, stretch=1)
+    send_btn = QPushButton("Send")
     _style_btn(send_btn, BTN_PRIMARY)
-    send_btn.pack(side=tk.LEFT)
-    ttk.Label(chat_card, text="Type an artist or track to hear next — the DJ responds and plays it",
-              font=("Helvetica", 8), foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 1))
-    last_request_lbl = ttk.Label(chat_card, textvariable=last_request_var, font=("Helvetica", 9, "italic"),
-              foreground=_TEXT, background=_CARD_BG, wraplength=420,
-              justify="center")
-    last_request_lbl.pack(pady=(0, 4))
-    wrap_labels.append(last_request_lbl)
+    send_btn.clicked.connect(on_chat_send)
+    req_lay.addWidget(send_btn)
+    chat_card.layout().addWidget(req_row)
 
-    # ---- genre-time rules: hour → genre, persisted to ~/.radio-genre-time.json ----
-    gt_hour_var = tk.StringVar(value="")
-    gt_genre_var = tk.StringVar(value="")
+    req_hint = QLabel("Type an artist or track to hear next — the DJ responds and plays it")
+    req_hint.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+    req_hint.setAlignment(Qt.AlignCenter)
+    chat_card.layout().addWidget(req_hint)
+
+    # ===== Genre-time rules =====
+    gt_hour_var = QLineEdit("")
+    gt_hour_var.setFixedWidth(70)
+    gt_genre_var = QLineEdit("")
+    gt_genre_var.setFixedWidth(150)
 
     def on_gt_add():
-        spec = gt_hour_var.get().strip()
-        genre = gt_genre_var.get().strip()
+        spec = gt_hour_var.text().strip()
+        genre = gt_genre_var.text().strip()
         if not spec or not genre:
             return
         try:
@@ -3181,90 +3355,118 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         for h in range(start, end + 1):
             genre_time[str(h)] = genre
         save_genre_time(genre_time)
-        gt_hour_var.set("")
-        gt_genre_var.set("")
+        gt_hour_var.clear()
+        gt_genre_var.clear()
         rebuild_gt_list()
 
     def on_gt_remove():
-        sel = gt_rules_list.curselection()
-        if not sel:
+        items = gt_rules_list.selectedItems()
+        if not items:
             return
-        hour = gt_rules_list.get(sel[0]).split(":", 1)[0].strip()
+        hour = items[0].text().split(":", 1)[0].strip()
         genre_time.pop(hour, None)
         save_genre_time(genre_time)
         rebuild_gt_list()
 
     def rebuild_gt_list():
-        gt_rules_list.delete(0, tk.END)
+        gt_rules_list.clear()
         if genre_time:
             for h, g in sorted(genre_time.items(), key=lambda kv: int(kv[0])):
-                gt_rules_list.insert(tk.END, f"{h}: {g}")
+                gt_rules_list.addItem(f"{h}: {g}")
         else:
-            # No rules yet — show the genres detected in the library so the
-            # box isn't blank and the user can see what to assign to hours.
             seen = set()
             for t in tracks:
                 g = t.get("genre") or "unknown"
                 if g not in seen:
                     seen.add(g)
-                    gt_rules_list.insert(tk.END, g)
+                    gt_rules_list.addItem(g)
             if not seen:
-                gt_rules_list.insert(tk.END, "(no genres detected yet)")
+                gt_rules_list.addItem("(no genres detected yet)")
 
     gt_card = section("Genre by time of day")
-    gt_row = tk.Frame(gt_card, bg=_CARD_BG)
-    gt_row.pack(pady=(0, 1))
-    ttk.Entry(gt_row, textvariable=gt_hour_var, width=8).pack(side=tk.LEFT, padx=(0, 2))
-    ttk.Label(gt_row, text="→", foreground=_SUBTEXT, background=_CARD_BG).pack(side=tk.LEFT)
-    ttk.Entry(gt_row, textvariable=gt_genre_var, width=16).pack(side=tk.LEFT, padx=(2, 4))
-    gt_add_btn = tk.Button(gt_row, text="Add genre-time rule", command=on_gt_add,
-                           foreground=_ACCENT, background=_PANEL)
+    gt_row = QWidget()
+    gt_row.setStyleSheet(f"background: {_CARD_BG};")
+    gt_lay = QHBoxLayout(gt_row)
+    gt_lay.setContentsMargins(0, 0, 0, 0)
+    gt_lay.setSpacing(4)
+    gt_hour_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    gt_genre_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    gt_lay.addWidget(gt_hour_var)
+    arrow = QLabel("→")
+    arrow.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-family: Helvetica; font-size: 10px;")
+    gt_lay.addWidget(arrow)
+    gt_lay.addWidget(gt_genre_var)
+    gt_add_btn = QPushButton("Add genre-time rule")
     _style_btn(gt_add_btn, BTN_ACCENT)
-    gt_add_btn.pack(side=tk.LEFT, padx=(4, 0))
-    gt_rules_list = tk.Listbox(gt_card, height=3, width=34)
-    gt_rules_list.pack(fill=tk.X, expand=True, padx=0, pady=(2, 1))
+    gt_add_btn.clicked.connect(on_gt_add)
+    gt_lay.addWidget(gt_add_btn)
+    gt_card.layout().addWidget(gt_row)
+
+    gt_rules_list = QListWidget()
+    gt_rules_list.setFixedHeight(70)
+    gt_rules_list.setStyleSheet(f"""
+        QListWidget {{ background: #1a1a1a; color: {_TEXT}; border: none; outline: none;
+                       font-family: Helvetica; font-size: 9px; }}
+    """)
+    gt_card.layout().addWidget(gt_rules_list)
     rebuild_gt_list()
-    gt_rem_btn = tk.Button(gt_card, text="Remove selected rule", command=on_gt_remove,
-                           foreground=_WARN_RED, background=_PANEL)
+
+    gt_rem_btn = QPushButton("Remove selected rule")
     _style_btn(gt_rem_btn, BTN_STOP)
-    gt_rem_btn.pack(pady=(0, 2))
-    ttk.Label(gt_card, text="e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz",
-              font=("Helvetica", 8), foreground=_SUBTEXT, background=_CARD_BG).pack(pady=(0, 3))
+    gt_rem_btn.clicked.connect(on_gt_remove)
+    gt_card.layout().addWidget(gt_rem_btn)
 
+    gt_hint = QLabel("e.g. 20 → Blues, 8 → Classical, 8-10 → Jazz")
+    gt_hint.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+    gt_hint.setAlignment(Qt.AlignCenter)
+    gt_card.layout().addWidget(gt_hint)
+
+    # ===== Metadata card =====
     write_tags_card = section("Metadata")
-    write_tags_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(write_tags_card, text="Write looked-up genres back to MP3 ID3 tags",
-                   variable=write_tags_var, foreground=_TEXT, background=_CARD_BG,
-                   selectcolor=_PANEL).pack(anchor="w", pady=(0, 4))
-    same_genre_var = tk.BooleanVar(value=False)
-    tk.Checkbutton(write_tags_card, text="Play same-genre tracks back to back",
-                   variable=same_genre_var, foreground=_TEXT, background=_CARD_BG,
-                   selectcolor=_PANEL).pack(anchor="w", pady=(0, 4))
+    write_tags_var = QCheckBox("Write looked-up genres back to MP3 ID3 tags")
+    write_tags_var.setChecked(False)
+    write_tags_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    write_tags_card.layout().addWidget(write_tags_var)
 
-    # ---- internet stream controls ----
-    stream_var = tk.BooleanVar(value=bool(stream))
-    stream_host_var = tk.StringVar(value=str(stream_host))
-    stream_port_var = tk.StringVar(value=str(stream_port))
-    stream_mount_var = tk.StringVar(value=str(stream_mount))
-    stream_pass_var = tk.StringVar(value=str(stream_password))
-    stream_bitrate_var = tk.StringVar(value=str(stream_bitrate))
-    # remember saved stream settings across restarts
+    same_genre_var = QCheckBox("Play same-genre tracks back to back")
+    same_genre_var.setChecked(False)
+    same_genre_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    write_tags_card.layout().addWidget(same_genre_var)
+
+    # ===== Internet stream card =====
+    stream_var = QCheckBox("Stream to internet")
+    stream_var.setChecked(bool(stream))
+    stream_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+
+    stream_host_var = QLineEdit(str(stream_host))
+    stream_host_var.setFixedWidth(80)
+    stream_port_var = QLineEdit(str(stream_port))
+    stream_port_var.setFixedWidth(50)
+    stream_mount_var = QLineEdit(str(stream_mount))
+    stream_mount_var.setFixedWidth(60)
+    stream_pass_var = QLineEdit(str(stream_password))
+    stream_pass_var.setFixedWidth(80)
+    stream_pass_var.setEchoMode(QLineEdit.Password)
+    stream_bitrate_var = QLineEdit(str(stream_bitrate))
+    stream_bitrate_var.setFixedWidth(40)
+    icecast_var = QCheckBox("Icecast server")
+    icecast_var.setChecked(bool(icecast))
+    icecast_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+
+    # remember saved stream settings
     if saved.get("stream_host"):
-        stream_host_var.set(saved["stream_host"])
+        stream_host_var.setText(saved["stream_host"])
     if saved.get("stream_port"):
-        stream_port_var.set(str(saved["stream_port"]))
+        stream_port_var.setText(str(saved["stream_port"]))
     if saved.get("stream_mount"):
-        stream_mount_var.set(saved["stream_mount"])
+        stream_mount_var.setText(saved["stream_mount"])
     if saved.get("stream_password"):
-        stream_pass_var.set(saved["stream_password"])
+        stream_pass_var.setText(saved["stream_password"])
     if saved.get("stream_bitrate"):
-        stream_bitrate_var.set(str(saved["stream_bitrate"]))
-    icecast_var = tk.BooleanVar(value=bool(icecast))
+        stream_bitrate_var.setText(str(saved["stream_bitrate"]))
 
     def setup_stream():
-        # One-time Icecast setup: write a default config (never clobbers an
-        # existing one) and print the copy-paste setup steps in-GUI.
-        wrote = write_default_icecast_config(password=stream_pass_var.get())
+        wrote = write_default_icecast_config(password=stream_pass_var.text())
         if wrote is not None:
             msg = f"Wrote default Icecast config to {wrote}\n\n"
         else:
@@ -3278,77 +3480,71 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         show_error("Internet radio setup", msg)
 
     def save_stream_cfg():
-        save_config({"city": city_var.get(), "music_dir": music_dir[0],
+        save_config({"city": city_var.text(), "music_dir": music_dir_holder[0],
                      "volume": volume_control["value"],
-                     "news_enabled": news_var.get(),
-                     "stream": stream_var.get(),
-                     "stream_host": stream_host_var.get(),
-                     "stream_port": stream_port_var.get(),
-                     "stream_mount": stream_mount_var.get(),
-                     "stream_password": stream_pass_var.get(),
-                     "stream_bitrate": stream_bitrate_var.get(),
-                     "icecast": icecast_var.get()})
+                     "news_enabled": news_var.isChecked(),
+                     "stream": stream_var.isChecked(),
+                     "stream_host": stream_host_var.text(),
+                     "stream_port": stream_port_var.text(),
+                     "stream_mount": stream_mount_var.text(),
+                     "stream_password": stream_pass_var.text(),
+                     "stream_bitrate": stream_bitrate_var.text(),
+                     "icecast": icecast_var.isChecked()})
 
-    gui_streamer = [None]  # the SimpleStreamer, started/stopped by the button below
-    mixer_holder = [None]  # the live Mixer, so the level meter can read peak_level
+    stream_btn = QPushButton("Start stream")
+    _style_btn(stream_btn, BTN_STREAM)
+    stream_status_var = QLabel("")
+    stream_status_var.setStyleSheet(f"color: {_ACCENT}; background: transparent; font-weight: bold; font-size: 9px; font-family: Helvetica;")
+    stream_status_var.setAlignment(Qt.AlignCenter)
+    stream_status_var.setWordWrap(True)
+    stream_listeners_var = QLabel("listeners: 0")
+    stream_listeners_var.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    stream_listeners_var.setAlignment(Qt.AlignCenter)
 
     def start_stream():
-        # One button to start the built-in HTTP streamer — no Icecast server,
-        # no config, no terminal. Listeners tune to the URL shown below.
         if gui_streamer[0] is not None:
             return
-        # Validate user-typed port/bitrate before touching ffmpeg so a bad
-        # entry shows a friendly error instead of a traceback.
         try:
-            port = int(stream_port_var.get() or 8000)
+            port = int(stream_port_var.text() or 8000)
         except ValueError:
-            stream_status_var.set("stream failed: port must be a number")
+            stream_status_var.setText("stream failed: port must be a number")
             print("stream failed: port must be a number", flush=True)
             return
         try:
-            bitrate = int(stream_bitrate_var.get() or 128)
+            bitrate = int(stream_bitrate_var.text() or 128)
         except ValueError:
-            stream_status_var.set("stream failed: bitrate must be a number")
+            stream_status_var.setText("stream failed: bitrate must be a number")
             print("stream failed: bitrate must be a number", flush=True)
             return
         try:
-            if icecast_var.get():
-                # Icecast mode: needs a separate icecast2 server + config.
-                s = Streamer(host=stream_host_var.get() or "localhost",
+            if icecast_var.isChecked():
+                s = Streamer(host=stream_host_var.text() or "localhost",
                              port=port,
-                             mount=stream_mount_var.get() or "/station",
-                             password=stream_pass_var.get() or "hackme",
+                             mount=stream_mount_var.text() or "/station",
+                             password=stream_pass_var.text() or "hackme",
                              bitrate=bitrate)
             else:
-                # Built-in HTTP streamer: no separate server, no config.
                 s = SimpleStreamer(port=port, bitrate=bitrate)
             try:
                 s.start()
             except RuntimeError as e:
-                stream_setup_instructions()
-                stream_status_var.set(f"stream failed: {e}")
+                stream_status_var.setText(f"stream failed: {e}")
                 print(f"stream start error: {e}", flush=True)
                 return
-            # If the station is already on air in local mode (soundcard open),
-            # restart it headless so the soundcard is released and only the
-            # stream goes out — nothing plays through the local speakers while
-            # streaming.
             was_playing = state["playing"]
             if was_playing:
                 stop()
-                station_thread[0].join(timeout=5)
+                th = station_thread[0]
+                if th is not None:
+                    th.join(timeout=5)
             gui_streamer[0] = s
             _style_btn(stream_btn, BTN_STREAM_LIVE)
-            stream_btn.config(text="Stop stream")
-            stream_status_var.set(f"Streaming: http://<this-computer>:{stream_port_var.get() or 8000}/")
-            stream_listeners_var.set("listeners: 0")
+            stream_btn.setText("Stop stream")
+            stream_status_var.setText(f"Streaming: http://<this-computer>:{port}/")
+            stream_listeners_var.setText("listeners: 0")
             print("stream started", flush=True)
-            # Restart the station with the streamer wired in as external_streamer,
-            # so play() runs headless (no sd.OutputStream) and local audio is off.
             if was_playing:
                 start()
-            # If the station isn't on air yet, the streamer is wired in when
-            # "Go on air" starts it (external_streamer is passed to run_station).
             mixer = mixer_holder[0]
             if mixer is not None:
                 mixer.set_sink(s.write)
@@ -3356,23 +3552,19 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         except (OSError, RuntimeError) as e:
             import traceback
             traceback.print_exc()
-            stream_status_var.set(f"stream failed: {type(e).__name__}: {e}")
+            stream_status_var.setText(f"stream failed: {type(e).__name__}: {e}")
             print(f"stream start error: {type(e).__name__}: {e}", flush=True)
 
     def stop_stream():
         s = gui_streamer[0]
         if s is not None:
-            # If the station is on air, stop it first so the soundcard is
-            # released; we'll restart it in local mode (soundcard on, no
-            # stream) once the streamer is gone.
             was_playing = state["playing"]
             if was_playing:
                 stop()
-                station_thread[0].join(timeout=5)
+                th = station_thread[0]
+                if th is not None:
+                    th.join(timeout=5)
             try:
-                # Unwire the streamer from the live mixer so local playback
-                # stops feeding the broadcast. The mixer callback reads
-                # self.sink on every frame, so this takes effect immediately.
                 mixer = mixer_holder[0]
                 if mixer is not None:
                     mixer.set_sink(None)
@@ -3381,16 +3573,15 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
                 print(f"stream stop error: {e}", flush=True)
             gui_streamer[0] = None
             _style_btn(stream_btn, BTN_STREAM)
-            stream_btn.config(text="Start stream")
-            stream_status_var.set("")
+            stream_btn.setText("Start stream")
+            stream_status_var.setText("")
             print("stream stopped", flush=True)
-            # Restart the station without a streamer so local audio comes back.
             if was_playing:
                 start()
         else:
             _style_btn(stream_btn, BTN_STREAM)
-            stream_btn.config(text="Start stream")
-            stream_status_var.set("")
+            stream_btn.setText("Start stream")
+            stream_status_var.setText("")
             print("stream stopped", flush=True)
 
     def toggle_stream():
@@ -3399,103 +3590,94 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         else:
             stop_stream()
 
-    stream_card = section("Internet stream")
-    stream_btn = tk.Button(stream_card, text="Start stream", command=toggle_stream,
-                           foreground=_OK_GREEN, background=_PANEL)
-    _style_btn(stream_btn, BTN_STREAM)
-    stream_btn.pack(pady=(0, 2))
+    stream_btn.clicked.connect(toggle_stream)
 
-    setup_btn = tk.Button(stream_card, text="Setup", command=setup_stream,
-                          foreground=_SUBTEXT, background=_PANEL)
+    setup_btn = QPushButton("Setup")
     _style_btn(setup_btn, {"fg": _SUBTEXT, "bg": _PANEL, "accent": _ACCENT_DIM})
-    setup_btn.pack(pady=(0, 2))
+    setup_btn.clicked.connect(setup_stream)
 
-    # Stream enable checkbox — when on, the station will also broadcast its
-    # mix to an Icecast mount (built-in HTTP streamer; separate server for
-    # --icecast mode).
-    stream_chk = ttk.Checkbutton(stream_card, text="Stream to internet",
-                                 variable=stream_var)
-    stream_chk.pack(anchor="w", pady=(0, 2))
+    stream_chk = stream_var  # already created above
 
-    # Compact stream settings row so they actually do something instead of
-    # being invisible variables.
-    st_row = tk.Frame(stream_card, bg=_CARD_BG)
-    st_row.pack(fill=tk.X, pady=(0, 2))
-    ttk.Label(st_row, text="host", foreground=_SUBTEXT,
-              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
-    ttk.Entry(st_row, textvariable=stream_host_var, width=10).pack(side=tk.LEFT,
-                                                                  padx=(2, 6))
-    ttk.Label(st_row, text="port", foreground=_SUBTEXT,
-              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
-    ttk.Entry(st_row, textvariable=stream_port_var, width=6).pack(side=tk.LEFT,
-                                                                  padx=(2, 6))
-    ttk.Label(st_row, text="mount", foreground=_SUBTEXT,
-              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
-    ttk.Entry(st_row, textvariable=stream_mount_var, width=8).pack(side=tk.LEFT,
-                                                                   padx=(2, 6))
+    stream_card = section("Internet stream")
+    stream_card.layout().addWidget(stream_btn)
+    stream_card.layout().addWidget(setup_btn)
+    stream_card.layout().addWidget(stream_chk)
 
-    st_row2 = tk.Frame(stream_card, bg=_CARD_BG)
-    st_row2.pack(fill=tk.X, pady=(0, 2))
-    ttk.Label(st_row2, text="pass", foreground=_SUBTEXT,
-              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
-    ttk.Entry(st_row2, textvariable=stream_pass_var, width=10, show="*").pack(
-        side=tk.LEFT, padx=(2, 6))
-    ttk.Label(st_row2, text="kbps", foreground=_SUBTEXT,
-              background=_CARD_BG, font=("Helvetica", 8)).pack(side=tk.LEFT)
-    ttk.Entry(st_row2, textvariable=stream_bitrate_var, width=6).pack(side=tk.LEFT,
-                                                                      padx=(2, 6))
-    icecast_chk = ttk.Checkbutton(st_row2, text="Icecast server",
-                                  variable=icecast_var)
-    icecast_chk.pack(side=tk.LEFT, padx=(10, 0))
+    st_row = QWidget()
+    st_row.setStyleSheet(f"background: {_CARD_BG};")
+    st_lay = QHBoxLayout(st_row)
+    st_lay.setContentsMargins(0, 0, 0, 0)
+    st_lay.setSpacing(4)
+    def _tiny_lbl(t):
+        l = QLabel(t)
+        l.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+        return l
+    st_lay.addWidget(_tiny_lbl("host"))
+    stream_host_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    st_lay.addWidget(stream_host_var)
+    st_lay.addWidget(_tiny_lbl("port"))
+    stream_port_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    st_lay.addWidget(stream_port_var)
+    st_lay.addWidget(_tiny_lbl("mount"))
+    stream_mount_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    st_lay.addWidget(stream_mount_var)
+    stream_card.layout().addWidget(st_row)
 
-    stream_status_var = tk.StringVar(value="")
-    stream_status_lbl = ttk.Label(stream_card, textvariable=stream_status_var,
-              font=("Helvetica", 9, "bold"), foreground=_ACCENT, background=_CARD_BG,
-              wraplength=420, justify="center")
-    stream_status_lbl.pack(pady=(0, 4))
-    wrap_labels.append(stream_status_lbl)
+    st_row2 = QWidget()
+    st_row2.setStyleSheet(f"background: {_CARD_BG};")
+    st_lay2 = QHBoxLayout(st_row2)
+    st_lay2.setContentsMargins(0, 0, 0, 0)
+    st_lay2.setSpacing(4)
+    st_lay2.addWidget(_tiny_lbl("pass"))
+    stream_pass_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    st_lay2.addWidget(stream_pass_var)
+    st_lay2.addWidget(_tiny_lbl("kbps"))
+    stream_bitrate_var.setStyleSheet(f"color: {_TEXT}; background: #1a1a1a; border: 1px solid {_CARD_BORDER}; border-radius: 3px; padding: 2px; font-family: Helvetica; font-size: 10px;")
+    st_lay2.addWidget(stream_bitrate_var)
+    icecast_var.setStyleSheet(f"color: {_TEXT}; background: transparent; font-size: 9px; font-family: Helvetica;")
+    st_lay2.addSpacing(10)
+    st_lay2.addWidget(icecast_var)
+    stream_card.layout().addWidget(st_row2)
 
-    stream_listeners_var = tk.StringVar(value="listeners: 0")
-    stream_listeners_lbl = ttk.Label(stream_card, textvariable=stream_listeners_var,
-              font=("Helvetica", 9), foreground=_SUBTEXT, background=_CARD_BG)
-    stream_listeners_lbl.pack(pady=(0, 4))
-    wrap_labels.append(stream_listeners_lbl)
+    stream_status_var.setAlignment(Qt.AlignCenter)
+    stream_card.layout().addWidget(stream_status_var)
+    stream_listeners_var.setAlignment(Qt.AlignCenter)
+    stream_card.layout().addWidget(stream_listeners_var)
 
-    # Persist stream settings whenever any of them change.
-    for _var in (stream_host_var, stream_port_var, stream_mount_var,
-                 stream_pass_var, stream_bitrate_var, stream_var, icecast_var):
-        _var.trace_add("write", lambda *_a: save_stream_cfg())
+    for _w in (stream_host_var, stream_port_var, stream_mount_var,
+               stream_pass_var, stream_bitrate_var):
+        _w.textChanged.connect(lambda _: save_stream_cfg())
+    stream_var.stateChanged.connect(lambda _: save_stream_cfg())
+    icecast_var.stateChanged.connect(lambda _: save_stream_cfg())
 
     if not stream_ok:
-        # ffmpeg is missing: streaming can't work, so disable the control and
-        # say why instead of failing with an opaque error when clicked.
-        stream_btn.config(state="disabled")
-        stream_status_var.set("Streaming unavailable — ffmpeg not installed")
+        stream_btn.setEnabled(False)
+        stream_status_var.setText("Streaming unavailable — ffmpeg not installed")
 
+    # ===== show_weather / show_headlines (marshal to GUI thread) =====
     def show_weather(w):
-        root.after(0, lambda: (weather_var.set(w),
-                               _set_dot("weather", bool(w))))
+        gui_call(lambda: (weather_var.setText(w),
+                          _set_dot("weather", bool(w))))
 
     def show_headlines(hs):
-        root.after(0, lambda: (headlines_var.set(" | ".join(hs) if hs else ""),
-                               _set_dot("news", bool(hs))))
+        gui_call(lambda: (headlines_var.setText(_hl_text(hs)),
+                          _set_dot("news", bool(hs))))
 
+    # city change debounce
     city_timer = {}
-
-    def on_city_change(*_a):
-        # persist the city right away so it's remembered across restarts
-        save_config({"city": city_var.get(), "music_dir": music_dir[0]})
-        # debounce only the weather re-fetch, not the save
+    def on_city_change():
+        save_config({"city": city_var.text(), "music_dir": music_dir_holder[0]})
         if "id" in city_timer:
-            root.after_cancel(city_timer["id"])
-        city_timer["id"] = root.after(600, lambda: wake_event.set())
-
-    city_var.trace_add("write", on_city_change)
+            city_timer["id"].stop()
+            city_timer.pop("id", None)
+        t = QTimer(win)
+        t.setSingleShot(True)
+        t.timeout.connect(lambda: (wake_event.set(), t.deleteLater()))
+        city_timer["id"] = t
+        t.start(600)
+    city_var.textChanged.connect(lambda _: on_city_change())
 
     def _restart_with(mdir):
-        # Stop the current broadcast cleanly (run_station also stops the
-        # Icecast streamer) before starting the new one, so we never have two
-        # sources on the same mount at once.
         stop_event.set()
         th = station_thread[0]
         if th is not None:
@@ -3504,87 +3686,95 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
         skip_event.clear()
         pause_event.clear()
         state["playing"] = True
-        root.after(0, lambda: (status_var.set("Curating…"),
-                               track_var.set("starting…"),
-                               air_dot.config(text="● ON AIR", foreground=air_color()),
-                               air_btn.config(state="normal", text="● ON AIR", foreground=_OK_GREEN),
-                               skip_btn.config(state="normal"),
-                               pause_btn.config(state="normal"),
-                               volume_scale.config(state="normal")))
+        gui_call(lambda: (status_var.setText("Curating…"),
+                          track_var.setText("starting…"),
+                          air_dot.setText("● ON AIR"),
+                          air_dot.setStyleSheet(f"color: {air_color()}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;"),
+                          air_btn.setText("● ON AIR"),
+                          air_btn.setStyleSheet(_btn_stylesheet(BTN_GO)),
+                          skip_btn.setEnabled(True),
+                          pause_btn.setEnabled(True),
+                          volume_scale.setEnabled(True)))
         station_thread[0] = threading.Thread(target=_run, args=(mdir, station, model,
-                                                                city_var.get, news_url, hours,
+                                                                city_var.text, news_url, hours,
                                                                 device, stop_event, skip_event,
                                                                 pause_event, volume_control,
                                                                 wake_event, show_weather,
                                                                 show_headlines,
-                                                                stream_var.get(),
-                                                                stream_host_var.get(),
-                                                                stream_port_var.get(),
-                                                                stream_mount_var.get(),
-                                                                stream_pass_var.get(),
-                                                                stream_bitrate_var.get(),
-                                                                icecast_var.get(),
+                                                                stream_var.isChecked(),
+                                                                stream_host_var.text(),
+                                                                stream_port_var.text(),
+                                                                stream_mount_var.text(),
+                                                                stream_pass_var.text(),
+                                                                stream_bitrate_var.text(),
+                                                                icecast_var.isChecked(),
                                                                 gui_streamer[0],
                                                                 genre_time,
-                                                                write_tags_var.get(),
-                                                                same_genre_var.get()),
+                                                                write_tags_var.isChecked(),
+                                                                same_genre_var.isChecked()),
                                              daemon=True)
         station_thread[0].start()
 
-    # ---- Dual analog VU meters (Winamp classic) ----
-    meters_row = tk.Frame(content, bg=_BG)
-    meters_row.pack(fill=tk.X, padx=8, pady=(4, 1))
+    # ===== Dual analog VU meters =====
+    meters_row = QWidget()
+    meters_row.setStyleSheet(f"background: {_BG};")
+    meters_lay = QHBoxLayout(meters_row)
+    meters_lay.setContentsMargins(0, 0, 0, 0)
+    meters_lay.setSpacing(8)
+    content_lay.addWidget(meters_row)
 
-    left_meter = _vu_meter(meters_row, "LEFT")
-    left_meter.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 8))
-
-    right_meter = _vu_meter(meters_row, "RIGHT")
-    right_meter.pack(side=tk.RIGHT, expand=True, fill=tk.X, padx=(8, 0))
-
-    # meter state used by poll()
+    left_meter = VUMeter("LEFT")
+    right_meter = VUMeter("RIGHT")
+    meters_lay.addWidget(left_meter, stretch=1)
+    meters_lay.addWidget(right_meter, stretch=1)
     vu_meters = [left_meter, right_meter]
 
-    ttk.Label(content, text="Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live",
-              font=("Helvetica", 8), foreground=_SUBTEXT, background=_BG).pack(pady=(0, 2))
+    tip = QLabel("Tip: type /home/bryce/Downloads in the folder box, then Switch music folder to change the music live")
+    tip.setStyleSheet(f"color: {_SUBTEXT}; background: transparent; font-size: 8px; font-family: Helvetica;")
+    tip.setAlignment(Qt.AlignCenter)
+    content_lay.addWidget(tip)
 
+    # ===== _run closure =====
     def _run(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc, wk, ow, oh,
              stm, stm_host, stm_port, stm_mount, stm_pass, stm_bitrate, stm_icecast, stm_external, gt, wt, sg):
         def on_playing():
-            root.after(0, lambda: (status_var.set("On air"),
-                                   air_dot.config(text="● ON AIR", foreground=air_color())))
+            gui_call(lambda: (status_var.setText("On air"),
+                              air_dot.setText("● ON AIR"),
+                              air_dot.setStyleSheet(f"color: {air_color()}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;")))
+
         def on_ollama(ok):
-            root.after(0, lambda: _set_dot("ollama", ok))
+            gui_call(lambda: _set_dot("ollama", ok))
+
         try:
             run_station(mdir, stn, mdl, cty, nws, hrs, dev, ev, sk, pu, vc,
                         on_started=on_playing, wake_event=wk, on_weather=ow,
                         on_headlines=oh, on_ollama=on_ollama,
                         next_track_holder=next_track_holder,
-                        news_enabled=news_var.get,
+                        news_enabled=news_var.isChecked,
                         on_mixer=lambda m: mixer_holder.__setitem__(0, m),
-                        # GUI owns the streamer lifecycle (start_stream /
-                        # stop_stream), so run_station never creates its own.
-                        # external_streamer is the SimpleStreamer already
-                        # started by "Start stream" (or None if not started yet).
                         stream=False, stream_host=stm_host, stream_port=stm_port,
                         stream_mount=stm_mount, stream_password=stm_pass,
                         stream_bitrate=stm_bitrate, icecast=stm_icecast,
                         external_streamer=stm_external,
                         genre_time=gt, write_tags=wt, same_genre=sg,
-                        on_prompt=lambda m: root.after(0, lambda: prompt_var.set(m)))
+                        on_prompt=lambda m: gui_call(lambda: prompt_var.setText(m)))
         except SystemExit:
             pass
         except (OSError, sd.PortAudioError, RuntimeError, ValueError) as e:
             print(f"station thread error: {type(e).__name__}: {e}", flush=True)
         finally:
             state["playing"] = False
-            root.after(0, lambda: (status_var.set("Off air"),
-                                   air_dot.config(text="● OFF AIR", foreground=_WARN_RED),
-                                   air_btn.config(state="normal", text="● OFF AIR", foreground=_WARN_RED),
-                                   track_var.set("—"),
-                                   info_var.set(""),
-                                   skip_btn.config(state="disabled"),
-                                   pause_btn.config(state="disabled", text="Pause"),
-                                   volume_scale.config(state="disabled")))
+            gui_call(lambda: (status_var.setText("Off air"),
+                              air_dot.setText("● OFF AIR"),
+                              air_dot.setStyleSheet(f"color: {_WARN_RED}; background: transparent; font-weight: bold; font-size: 14px; font-family: Helvetica;"),
+                              track_var.setText("—"),
+                              info_var.setText(""),
+                              air_btn.setText("● OFF AIR"),
+                              air_btn.setStyleSheet(_btn_stylesheet(BTN_GO)),
+                              skip_btn.setEnabled(False),
+                              pause_btn.setEnabled(False),
+                              pause_btn.setText("Pause"),
+                              volume_scale.setEnabled(False)))
 
     def _info(t):
         parts = []
@@ -3598,115 +3788,95 @@ def launch_gui(music_dir, station, model, city, news_url, hours, device=None,
             parts.append(t["genre"])
         return " • ".join(parts)
 
+    # ===== poll timer (VU meters + now playing) =====
     def poll():
+        global current_track
         if state["playing"] and current_track:
             t = track_lookup.get(current_track, {})
-            track_var.set(current_track)
-            info_var.set(_info(t) or "—")
-            next_track_var.set(next_track_holder[0] or "—")
+            track_var.setText(current_track)
+            info_var.setText(_info(t) or "—")
+            next_track_var.setText(next_track_holder[0] or "—")
         else:
-            track_var.set("—")
-            info_var.set("")
-            next_track_var.set("—")
-        # Dual VU meters: show each channel's output peak so you can see audio flowing
+            track_var.setText("—")
+            info_var.setText("")
+            next_track_var.setText("—")
         mixer = mixer_holder[0]
         peak = mixer.peak_level if mixer is not None else 0.0
         active = not (mixer is None or mixer.paused)
-        # Slightly jitter left/right so the meters look analog even on a flat line
-        import random
+        import random as _r
         l_peak = peak if active else 0.0
-        r_peak = peak * random.uniform(0.85, 1.0) if active else 0.0
-        for m in vu_meters:
-            canvas = m.canvas
-            bar = m.bar
-            text = m.text
-            p = l_peak if m is left_meter else r_peak
-            height = int(p * 47) if active else 0
-            canvas.coords(bar, 8, 51 - height, 52, 51)
-            if p > 0.5:
-                canvas.itemconfig(bar, fill=_DJ_PINK)
-            elif p > 0.15:
-                canvas.itemconfig(bar, fill=_ACCENT)
-            else:
-                canvas.itemconfig(bar, fill="#333333")
-            canvas.itemconfig(text, text=f"{p*100:3.0f}%")
-        root.after(300, poll)
+        r_peak = peak * _r.uniform(0.85, 1.0) if active else 0.0
+        left_meter.set_level(l_peak, active)
+        right_meter.set_level(r_peak, active)
+        s = gui_streamer[0]
+        stream_listeners_var.setText(f"listeners: {s.listener_count}" if s is not None else "listeners: 0")
 
-    # Open tall enough that the whole control panel is visible at launch;
-    # shrinking the window then scales fonts down, and the scrollbar lets
-    # you reach anything that still overflows.
-    root.geometry("1150x700")
-    root.minsize(900, 560)
-    root.bind("<Configure>", lambda _e: scale_content())
+    poll_timer = QTimer(win)
+    poll_timer.timeout.connect(poll)
+    poll_timer.start(300)
 
-    # Register every widget under the scrollable container so resizing shrinks
-    # fonts and padding (not just reflowing text). Done after all widgets are
-    # created so their base packing geometry is captured.
-    import tkinter.font as tkfont
+    vis_timer = QTimer(win)
+    vis_timer.timeout.connect(lambda: None)  # ScopeCanvas self-ticks
+    # ScopeCanvas already has its own internal QTimer.
 
-    def track(widget):
-        base_font = None
-        try:
-            f = tkfont.Font(font=widget.cget("font"))
-            base_font = (f.cget("family"), int(f.cget("size")), f.cget("weight"), f.cget("slant"))
-        except tk.TclError:
-            pass
-        tracked.append([widget, base_font])
+    # ===== initial scan =====
+    print(f"launch_gui: scanning {music_dir_holder[0]}", flush=True)
+    try:
+        tracks = scan(music_dir_holder[0])
+    except (OSError, sf.LibsndfileError, json.JSONDecodeError) as e:
+        print(f"launch_gui: scan failed: {e}", flush=True)
+        import traceback
+        traceback.print_exc()
+        tracks = []
+    print(f"launch_gui: scanned {len(tracks)} tracks", flush=True)
+    track_lookup = {t["name"]: t for t in tracks}
+    try:
+        learning = load_learning()
+    except (OSError, json.JSONDecodeError):
+        learning = {}
+    info_var.setText(f"{len(tracks)} tracks loaded" if tracks else "no audio files found")
+    for t in tracks:
+        playlist.addItem(t.get("name", "—"))
+    rebuild_gt_list()
 
-    def _register(widget):
-        track(widget)
-        for child in widget.winfo_children():
-            _register(child)
-
-    _register(main_outer)
+    # ===== show window =====
+    win.show()
 
     def on_close():
-        # Cleanly stop everything when the window is closed so we don't leave
-        # ffmpeg, the HTTP streamer, or the audio device running in the
-        # background.
         try:
             stop_stream()
         except OSError:
             pass
         try:
             stop()
-        except tk.TclError:
+        except Exception:
             pass
-        root.destroy()
+        win.close()
 
-    root.protocol("WM_DELETE_WINDOW", on_close)
+    def _qt_close_event(event):
+        try:
+            stop_stream()
+        except OSError:
+            pass
+        try:
+            stop()
+        except Exception:
+            pass
+        event.accept()
 
-    poll()
-    root.mainloop()
+    win.closeEvent = _qt_close_event
 
+    return win
 
 def show_error(title, message):
-    """Show a tkinter error dialog — used when Terminal=false hides tracebacks."""
-    import tkinter as tk
-    from tkinter import messagebox
-
-    root = tk._default_root
-    created = False
-    if root is None:
-        root = tk.Tk()
-        root.withdraw()
-        created = True
-
-    try:
-        if created:
-            messagebox.showerror(title, message)
-        else:
-            # A GUI is already running — use a Toplevel so we never create a
-            # second Tk() instance, which can hard-crash the windowing system.
-            dialog = tk.Toplevel(root)
-            dialog.withdraw()
-            messagebox.showerror(title, message, parent=dialog)
-            dialog.destroy()
-    finally:
-        if created:
-            root.destroy()
-
-
+    """Show a PySide6 error dialog — used when Terminal=false hides tracebacks."""
+    app = q_app_instance()
+    dlg = QMessageBox()
+    dlg.setIcon(QMessageBox.Critical)
+    dlg.setWindowTitle(title)
+    dlg.setText(message)
+    dlg.setStandardButtons(QMessageBox.Ok)
+    dlg.exec()
 def main():
     ap = argparse.ArgumentParser(description="Local AI radio station with a live DJ")
     ap.add_argument("music_dir", nargs="?", default=None)
@@ -3822,12 +3992,15 @@ def main():
             # GUI owns the news default: off unless the user clicks the checkbox.
             # launch_gui restores a saved news_enabled from ~/.radio-station.json
             # if the user explicitly enabled it before.
-            launch_gui(music_dir, args.station, args.model, args.city, args.news,
+            win = launch_gui(music_dir, args.station, args.model, args.city, args.news,
                        args.hours, args.device,
                        stream=args.stream, stream_host=args.stream_host,
                        stream_port=args.stream_port, stream_mount=args.stream_mount,
                        stream_password=args.stream_password,
                        stream_bitrate=args.stream_bitrate, icecast=args.icecast)
+            if win is not None:
+                app = q_app_instance()
+                sys.exit(app.exec())
             return
 
         # CLI mode: validate runtime dependencies before starting so the user
